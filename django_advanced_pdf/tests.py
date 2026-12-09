@@ -1098,3 +1098,127 @@ class ContinuationPageUsedTests(unittest.TestCase):
             self.assertGreater(len(document), 1)
             first_line_top = [min(block[1] for block in page.get_text('blocks')) / mm for page in document]
         self.assertAlmostEqual(40, first_line_top[1] - first_line_top[0], delta=0.5)
+
+
+class OverflowPieceTallerThanAPageTests(unittest.TestCase):
+    """
+    overflow_gt_height cuts a tall cell into rows at its <br/>s, so that a page can break between them. A piece
+    between two <br/>s taller than any page made a row no page could hold, and the table could not be laid out
+    at all; it is cut into its lines as well. A4 portrait with 10mm borders and none on the right: the table is
+    200mm wide, and the text cell 140mm, less its padding.
+    """
+
+    # The cell's first row is 137mm wide inside its padding, the rows after 134mm.
+    STYLE = """
+        <style>
+            first {left_padding:1;right_padding:2;}
+            later {left_padding:3;right_padding:3;top_padding:0;bottom_padding:0;}
+        </style>"""
+
+    @classmethod
+    def document(cls, piece, before_rows=''):
+        return f"""
+        <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
+                  border_top_first="10" border_bottom_first="10" border_left_first="10"
+                  border_top_continuation="10" border_bottom_continuation="10" border_left_continuation="10">
+            {cls.STYLE}
+            <table>
+                {before_rows}
+                <tr><td width="30%">Item</td>
+                    <td width="70%" overflow_gt_height="20" overflow_top_class="first" overflow_middle_class="later"
+                        overflow_bottom_class="later" user_html="true"><![CDATA[Heading<br/>{piece}]]></td></tr>
+            </table>
+        </document>"""
+
+    @classmethod
+    def build(cls, piece, before_rows=''):
+        with no_runaway_build():
+            result = ReportXML(test_mode=True).load_xml_and_make_pdf(xml=cls.document(piece, before_rows))
+        return fitz.open('pdf', result.getvalue())
+
+    @staticmethod
+    def cell_lines(document):
+        """Each page's lines in the text cell, with their spans' fonts, but for the heading and the page number
+        in the pager's footer."""
+        pages = []
+        for page in document:
+            lines = []
+            for block in page.get_text('dict')['blocks']:
+                for line in block.get('lines', []):
+                    text = ''.join(span['text'] for span in line['spans']).strip()
+                    if line['bbox'][0] > 70 * mm and text != 'Heading' and not re.fullmatch(r'Page \d+ of \d+', text):
+                        lines.append((text, {span['font'] for span in line['spans'] if span['text'].strip()}))
+            pages.append(lines)
+        return pages
+
+    @staticmethod
+    def wrapped(piece, width):
+        """The piece's lines as ReportLab wraps it whole at this width."""
+        from django_advanced_pdf.engine.enhanced_paragraph.enhanced_paragraph import EnhancedParagraph
+        from django_advanced_pdf.engine.enhanced_paragraph.style import EnhancedParagraphStyle
+
+        lines = EnhancedParagraph(f'<td>{piece}</td>'.encode(), EnhancedParagraphStyle('p')).break_lines(width).lines
+        if lines and isinstance(lines[0], tuple):
+            return [' '.join(words).strip() for _, words in lines]
+        return [''.join(word.text for word in line.words).strip() for line in lines]
+
+    def test_without_the_cut_the_piece_cannot_be_laid_out(self):
+        """The case itself: left whole, the piece makes a row no page can hold."""
+        piece = ' '.join(f'word{number}' for number in range(1500))
+        with unittest.mock.patch.object(ReportXML, 'get_tallest_frame_height', return_value=None):
+            with self.assertRaises(LayoutError):
+                self.build(piece)
+
+    def test_a_piece_taller_than_any_page_prints_across_pages_in_its_own_lines(self):
+        """
+        Every line as ReportLab wraps the whole piece in the narrowest of the cell's rows, so no line is wrapped
+        again where it lands. Measured at the first row's width or the column's, the lines would be too long.
+        """
+        piece = ' '.join(f'w{number}' + 'x' * (number % 7) for number in range(1500))
+        pages = self.cell_lines(self.build(piece))
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(pages))
+        printed = [text for page in pages for text, _ in page]
+        self.assertEqual(self.wrapped(piece, 134 * mm), printed)
+        self.assertNotEqual(self.wrapped(piece, 137 * mm), printed)
+
+    def test_a_word_wider_than_a_line_is_cut_within_the_word(self):
+        """Text with no spaces, as a list joined by commas, is cut where ReportLab splits the word."""
+        piece = ','.join(f'{number}mm' for number in range(2500))
+        pages = self.cell_lines(self.build(piece))
+        self.assertGreater(len(pages), 1)
+        printed = [text for page in pages for text, _ in page]
+        self.assertEqual(piece, ''.join(printed))
+        self.assertEqual(self.wrapped(piece, 134 * mm), printed)
+
+    def test_markup_open_at_a_cut_carries_on_into_the_next_line(self):
+        """A bold run across the page break is bold on both pages, and what follows it is not."""
+        bold = ' '.join(f'bold{number}' for number in range(1500))
+        plain = ' '.join(f'plain{number}' for number in range(40))
+        pages = self.cell_lines(self.build(f'<b>{bold}</b> {plain}'))
+        self.assertGreater(len(pages), 1)
+        lines = [line for page in pages for line in page]
+        bold_lines = [fonts for text, fonts in lines if 'plain' not in text]
+        plain_lines = [fonts for text, fonts in lines if 'bold' not in text]
+        self.assertTrue(all(fonts == {'Helvetica-Bold'} for fonts in bold_lines))
+        self.assertTrue(plain_lines)
+        self.assertTrue(all(fonts == {'Helvetica'} for fonts in plain_lines))
+        self.assertEqual(bold.split() + plain.split(), ' '.join(text for text, _ in lines).split())
+
+    def test_a_piece_that_fits_a_page_is_left_whole(self):
+        """
+        After a 200mm row the piece, about 150mm, does not fit what is left of the page but fits the next. It
+        moves on whole, as it always did: only a piece no page can hold is cut.
+        """
+        piece = ' '.join(f'word{number}' for number in range(400))
+        before = '<tr row_height="200"><td>r1</td><td>x</td></tr>'
+
+        def page_texts():
+            return [page.get_text() for page in self.build(piece, before_rows=before)]
+
+        pages = page_texts()
+        self.assertNotIn('word0', pages[0])
+        self.assertIn('word0', pages[1])
+        self.assertIn('word399', pages[1])
+        with unittest.mock.patch.object(ReportXML, 'get_tallest_frame_height', return_value=None):
+            self.assertEqual(page_texts(), pages)

@@ -1,3 +1,4 @@
+import bisect
 import copy
 import re
 from io import StringIO, BytesIO
@@ -89,6 +90,8 @@ class ReportXML(object):
         self.held_variables = None
         self.has_potential_xml_errors = False
         self.pager_blocks = []
+        # The height of the tallest frame any page has, in points; set by make_pdf.
+        self.tallest_frame_height = None
 
         if pager_kwargs is None:
             self.pager_kwargs = {}
@@ -205,6 +208,7 @@ class ReportXML(object):
         story = []
         page_width = (pager.page_width() - pager.pageused.left - pager.pageused.right) / mm
         page_height = (pager.page_height() - pager.pageused.top - pager.page_used_bottom()) / mm
+        self.tallest_frame_height = self.get_tallest_frame_height(pager=pager, page_size=page_size)
         self.process_xml(root_element=root_element,
                          story=story,
                          page_width=page_width,
@@ -219,6 +223,20 @@ class ReportXML(object):
                           pager_blocks=self.pager_blocks)
 
         doc.build(story, canvasmaker=self.canvasmaker)
+
+    @staticmethod
+    def get_tallest_frame_height(pager, page_size):
+        """
+        The most any page's frame can hold, in points: the page less the margins and the room the pager
+        keeps, on the first page and on the continuation pages, as DocTemplate builds the frames. Pager
+        blocks only take more away, so nothing taller than this fits on any page.
+        """
+        heights = []
+        for first_page in (True, False):
+            margins = pager.margins(first_page=first_page)
+            page_used = pager.get_page_used(first_page=first_page)
+            heights.append(page_size[1] - page_used['top'] - margins['top'] - page_used['bottom'] - margins['bottom'])
+        return max(heights)
 
     def get_pager(self, *args, **kwargs):
         return self.pager_types.get(self.page_style, self.default_pager)(*args, **kwargs)
@@ -911,7 +929,8 @@ class ReportXML(object):
                         row_data=row_data,
                         overflow_rows=overflow_rows,
                         rows_variables=rows_variables,
-                        held_cells=held_cells)
+                        held_cells=held_cells,
+                        tr_element=tr_element)
 
                     if overflow_row_count > 0:
                         overflow_elements.append(td_element)
@@ -1462,10 +1481,203 @@ class ReportXML(object):
         else:
             return float(raw_overflow_gt_height) * mm
 
+    @staticmethod
+    def horizontal_padding(commands, col, row, column_count):
+        """
+        The left and right padding ReportLab gives the cell at (col, row) under these table style commands:
+        the last command covering it wins, and where none does ReportLab's own 6 points a side. An end row of
+        -1 runs on to the table's last row, which is never above this one; a start row counted from the end
+        cannot be placed yet, so it is passed over.
+        """
+        padding = {'LEFTPADDING': 6, 'RIGHTPADDING': 6}
+        for command in commands:
+            if command[0] not in padding:
+                continue
+            (start_col, start_row), (end_col, end_row) = command[1], command[2]
+            if start_row < 0:
+                continue
+            start_col, end_col = (column + column_count if column < 0 else column for column in (start_col, end_col))
+            if start_col <= col <= end_col and start_row <= row and (end_row < 0 or row <= end_row):
+                padding[command[0]] = command[3]
+        return padding['LEFTPADDING'] + padding['RIGHTPADDING']
+
+    def overflow_cell_padding(self, styles, tr_element, td_element, start_col, end_col, row_count, column_count):
+        """
+        The most left and right padding, together, that a cell split into overflow rows has in any of them:
+        its first row under the styles so far and its overflow_top class, and the rows after under the cell's
+        own styles and its overflow_middle or overflow_bottom class, then its row's unless overflow_ignore,
+        in the order process_tr and process_over_flow_xml give them.
+        """
+        first = list(styles)
+        self.process_css_for_table(tag=td_element, styles=first, other_styles={}, start_col=start_col,
+                                   start_row=row_count, end_col=end_col, end_row=row_count,
+                                   style_tag_name='overflow_top_style', class_tag_name='overflow_top_class')
+        paddings = [self.horizontal_padding(first, start_col, row_count, column_count)]
+        next_row = row_count + 1
+        for position in ('middle', 'bottom'):
+            later = list(styles)
+            self.process_css_for_table(tag=td_element, styles=later, other_styles={}, start_col=start_col,
+                                       start_row=next_row, end_col=end_col, end_row=next_row)
+            self.process_css_for_table(tag=td_element, styles=later, other_styles={}, start_col=start_col,
+                                       start_row=next_row, end_col=end_col, end_row=next_row,
+                                       style_tag_name='overflow_%s_style' % position,
+                                       class_tag_name='overflow_%s_class' % position)
+            if tr_element is not None and tr_element.get('overflow_ignore', 'False') != 'True':
+                self.process_css_for_table(tr_element, later, {}, start_row=next_row, end_row=next_row,
+                                           start_col=0, ignore_lines=True)
+            paddings.append(self.horizontal_padding(later, start_col, next_row, column_count))
+        return max(paddings)
+
+    @staticmethod
+    def furthest_fit(positions, fits, first=0):
+        """
+        The index of the last of positions[first:], in order, at which fits() still holds, or None where it
+        fails at the first. fits() must hold up to some position and fail from there on. It is tried at
+        first, first + 1, first + 3, ... and then between, so a short run costs few tries however long the
+        list.
+        """
+        if first >= len(positions) or not fits(positions[first]):
+            return None
+        good, step = first, 1
+        while True:
+            probe = good + step
+            if probe >= len(positions):
+                if fits(positions[-1]):
+                    return len(positions) - 1
+                bad = len(positions) - 1
+                break
+            if not fits(positions[probe]):
+                bad = probe
+                break
+            good, step = probe, step * 2
+        while bad - good > 1:
+            middle = (good + bad) // 2
+            if fits(positions[middle]):
+                good = middle
+            else:
+                bad = middle
+        return good
+
+    def split_part_into_lines(self, raw_part, open_tags, style, width):
+        """
+        One piece of a cell's XML (a part of split_cell's, between two <br/>s) cut where its text wraps at
+        this width, a line apiece, as ReportLab wraps it: after the last word that fits, or, where the next
+        word is wider than a whole line, which ReportLab splits, after its last character that fits.
+        Returns (row_xml, raw_part, open_tags) for each line, in split_cell's form: open_tags are those still
+        open at its end, and row_xml reopens those open at its start and closes its own.
+        """
+        text = raw_part.decode()
+        stack = list(open_tags)
+        stacks = {0: tuple(stack)}
+        # The end of each character or entity printed, and of each run of spaces after one (where a line may
+        # break) with the end of the character before it.
+        char_ends = []
+        word_ends = []
+        word_content_ends = []
+        closed = False
+        for match in re.finditer(r'<[^<>]*>|&#?\w+;|\s+|[^<&\s]|[<&]', text):
+            token = match.group(0)
+            if token.startswith('<') and token.endswith('>') and len(token) > 2:
+                # the open tags, kept as split_cell keeps them
+                if token[-2] != '/' and not closed:
+                    tag_name = re.search(r'\w+', token).group(0)
+                    if token[1] == '/':
+                        if not stack:
+                            closed = True
+                        elif tag_name == stack[-1][0]:
+                            stack.pop()
+                            if tag_name == 'td' and not stack:
+                                closed = True
+                    else:
+                        stack.append((tag_name, token))
+            elif token.isspace():
+                if char_ends:
+                    word_ends.append(match.end())
+                    word_content_ends.append(char_ends[-1])
+            else:
+                char_ends.append(match.end())
+            stacks[match.end()] = tuple(stack)
+
+        def line_xml(start, end):
+            reopen = ''.join(tag for _, tag in stacks[start])
+            close = ''.join('</%s>' % name for name, _ in reversed(stacks[end]))
+            return (reopen + text[start:end] + close).encode()
+
+        def one_line(start):
+            """The index in char_ends of the furthest character that still fits on a line begun at start."""
+            return self.furthest_fit(char_ends, first=bisect.bisect_right(char_ends, start), fits=lambda end: (
+                EnhancedParagraph(line_xml(start, end), style, css_classes=self.styles).count_lines(width) <= 1))
+
+        cuts = []
+        start = 0
+        while True:
+            first_char = bisect.bisect_right(char_ends, start)
+            if first_char == len(char_ends):
+                # nothing left to print, only spaces or tags: they end the line before
+                if cuts:
+                    cuts[-1] = len(text)
+                else:
+                    cuts.append(len(text))
+                break
+            furthest = one_line(start)
+            if furthest is None:
+                furthest = first_char  # not even one character fits: it has a line to itself
+            if furthest == len(char_ends) - 1:
+                cuts.append(len(text))  # the rest fits
+                break
+            # The last word that fits whole: its run of spaces ends the line.
+            word = bisect.bisect_right(word_content_ends, char_ends[furthest]) - 1
+            end = word_ends[word] if word >= 0 and word_content_ends[word] > start else None
+            if end is not None:
+                # The next word goes on the next line, unless it is wider than a whole line by itself,
+                # when ReportLab starts it here and splits it.
+                next_word = word + 1
+                next_word_end = word_content_ends[next_word] if next_word < len(word_ends) else char_ends[-1]
+                fits_alone = one_line(end)
+                if fits_alone is not None and char_ends[fits_alone] < next_word_end:
+                    end = None
+            if end is None:
+                end = char_ends[furthest]
+            cuts.append(end)
+            start = end
+
+        result = []
+        start = 0
+        for end in cuts:
+            result.append((line_xml(start, end), text[start:end].encode(), list(stacks[end])))
+            start = end
+        return result
+
+    def split_parts_taller_than_a_page(self, parts, raw_parts, held_working_tags, style, avail_width, line_width):
+        """
+        split_cell cuts a cell at its <br/>s so that a page can break between the pieces, but a piece with
+        no <br/> in it is never cut, and one taller than any page makes a row that no page can hold: the
+        table cannot be laid out at all. Each such piece is cut into its lines here, as split_part_into_lines
+        cuts it, and the rest are left as they were. A piece measured at the column's whole width is no
+        taller than it prints, so a piece that fits a page, and every cell of a document that lays out
+        today, is never cut.
+        """
+        new_parts, new_raw_parts, new_working_tags = [], [], []
+        open_tags = []
+        for part, raw_part, working_tags in zip(parts, raw_parts, held_working_tags):
+            paragraph = EnhancedParagraph(part, style, css_classes=self.styles)
+            if paragraph.calc_text_height(avail_width=avail_width) > self.tallest_frame_height:
+                for line_part, line_raw_part, line_open_tags in self.split_part_into_lines(
+                        raw_part=raw_part, open_tags=open_tags, style=style, width=line_width):
+                    new_parts.append(line_part)
+                    new_raw_parts.append(line_raw_part)
+                    new_working_tags.append(line_open_tags)
+            else:
+                new_parts.append(part)
+                new_raw_parts.append(raw_part)
+                new_working_tags.append(working_tags)
+            open_tags = working_tags
+        return new_parts[0], new_parts[1:], new_raw_parts, new_working_tags
+
     def process_overflow_height(self, td_element, index, overflow_gt_height, xml, style, other_styles,
                                 col_widths, table_width, col_span,
                                 styles, offset, col_count, row_count, row_span, row_data, overflow_rows,
-                                rows_variables, held_cells):
+                                rows_variables, held_cells, tr_element=None):
         widths = self.process_column_widths(col_widths, table_width)
         overflow_gt_height = self.get_overflow_overflow_gt_height(raw_overflow_gt_height=overflow_gt_height,
                                                                   held_cells=held_cells,
@@ -1483,6 +1695,15 @@ class ReportXML(object):
 
         xml, overflow_rows_xml, raw_parts, held_working_tags, alt_method = self.split_cell(
             xml=xml, overflow_length=0, overflow_size=overflow_gt_height)
+
+        if not alt_method and self.tallest_frame_height is not None and height > self.tallest_frame_height:
+            padding = self.overflow_cell_padding(styles=styles, tr_element=tr_element, td_element=td_element,
+                                                 start_col=col_count + offset,
+                                                 end_col=col_count + offset + col_span - 1,
+                                                 row_count=row_count, column_count=len(widths))
+            xml, overflow_rows_xml, raw_parts, held_working_tags = self.split_parts_taller_than_a_page(
+                parts=[xml] + overflow_rows_xml, raw_parts=raw_parts, held_working_tags=held_working_tags,
+                style=style, avail_width=avail_width, line_width=avail_width - padding)
 
         working_height = 0
         working_xml = b''
