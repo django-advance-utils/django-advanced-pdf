@@ -11,6 +11,7 @@ from reportlab.lib.pagesizes import A4, A6, A5, A3, A2, A1, A0, LETTER, LEGAL, E
 from reportlab.lib.units import mm
 from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen import canvas
+from .sections import SectionRecorder
 from reportlab.platypus import BaseDocTemplate, Frame, PageTemplate, SimpleDocTemplate, Flowable, Table, TableStyle
 
 logger = logging.getLogger("reportlab.platypus")
@@ -56,7 +57,7 @@ class ObjectPosition(Flowable):
             flowable.drawOn(self.canv, pos_x, pos_y)
 
 
-class DocTemplate(SimpleDocTemplate):
+class DocTemplate(SectionRecorder, SimpleDocTemplate):
     def __init__(self, heading, pager, pager_blocks, *args, **kwargs):
         BaseDocTemplate.__init__(self, *args, **kwargs)
         #  Create and add two page templates each comprising a single frame to handle the

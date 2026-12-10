@@ -1098,3 +1098,120 @@ class ContinuationPageUsedTests(unittest.TestCase):
             self.assertGreater(len(document), 1)
             first_line_top = [min(block[1] for block in page.get_text('blocks')) / mm for page in document]
         self.assertAlmostEqual(40, first_line_top[1] - first_line_top[0], delta=0.5)
+
+
+class SectionTests(unittest.TestCase):
+    """<section>: named runs of elements a layout can break and space, with a report of where each landed."""
+
+    @staticmethod
+    def lines(count, prefix='line'):
+        return ''.join(f'<p>{prefix} {n}</p>' for n in range(count))
+
+    def build(self, body, layout=None):
+        report = ReportXML(test_mode=True, layout=layout)
+        result = report.load_xml_and_make_pdf(f'<document page_size="A4" page_orientation="portrait">{body}</document>')
+        with fitz.open('pdf', result.getvalue()) as document:
+            pages = [page.get_text() for page in document]
+        return report, pages
+
+    @staticmethod
+    def section(report, key):
+        return next(section for section in report.layout_report['sections'] if section['key'] == key)
+
+    def test_a_section_with_no_layout_prints_as_its_children(self):
+        body = self.lines(5) + '<page_break/>' + self.lines(5, 'terms')
+        sectioned = (f'<section key="intro">{self.lines(5)}</section>'
+                     f'<section key="terms" break="true">{self.lines(5, "terms")}</section>')
+        _, plain = self.build(body)
+        report, pages = self.build(sectioned)
+        self.assertEqual(plain, pages)
+        self.assertEqual(2, report.layout_report['pages'])
+        self.assertEqual([1, 2], [s['page'] for s in report.layout_report['sections']])
+
+    def test_a_section_inside_another_prints_as_part_of_it(self):
+        body = (f'<section key="outer">{self.lines(3)}'
+                f'<section key="inner" break="true">{self.lines(3, "inner")}</section>{self.lines(2, "after")}'
+                '</section>')
+        report, pages = self.build(body, layout={'inner': {'page_break': True}})
+        self.assertEqual(1, len(pages))
+        self.assertIn('inner 2', pages[0])
+        self.assertEqual(['outer'], [s['key'] for s in report.layout_report['sections']])
+        self.assertEqual(1, self.section(report, 'outer')['page'])
+
+    def test_no_sections_no_report(self):
+        report, _ = self.build(self.lines(3))
+        self.assertIsNone(report.layout_report)
+
+    def test_page_break_starts_the_section_on_a_new_page(self):
+        body = f'<section key="a">{self.lines(3)}</section><section key="b">{self.lines(3, "b")}</section>'
+        report, pages = self.build(body, layout={'b': {'page_break': True}})
+        self.assertEqual(2, len(pages))
+        self.assertNotIn('b 0', pages[0])
+        self.assertEqual(2, self.section(report, 'b')['page'])
+
+    def test_page_break_on_a_section_already_at_the_top_adds_no_blank_page(self):
+        body = f'<section key="a">{self.lines(3)}</section><section key="b">{self.lines(3, "b")}</section>'
+        report, pages = self.build(body, layout={'a': {'page_break': True}})
+        self.assertEqual(1, len(pages))
+
+    def test_page_break_false_takes_away_the_templates_break(self):
+        body = (f'<section key="a">{self.lines(3)}</section>'
+                f'<section key="terms" break="true">{self.lines(3, "terms")}</section>')
+        report, pages = self.build(body, layout={'terms': {'page_break': False}})
+        self.assertEqual(1, len(pages))
+        self.assertEqual(1, self.section(report, 'terms')['page'])
+
+    def test_space_above_moves_the_section_down(self):
+        body = f'<section key="a">{self.lines(3)}</section><section key="b">{self.lines(3, "b")}</section>'
+        before, _ = self.build(body)
+        after, _ = self.build(body, layout={'b': {'space_above': 12}})
+        self.assertAlmostEqual(12, self.section(after, 'b')['top_mm'] - self.section(before, 'b')['top_mm'], delta=0.2)
+
+    def test_a_section_that_moves_on_reports_the_page_it_landed_on(self):
+        # Something that can't split, too tall for what is left of page 1, moves whole to page 2: the section
+        # must report page 2, not the page it would have started on.
+        body = f'{self.lines(62)}<section key="block"><spacer style="height:50"/><p>after the block</p></section>'
+        report, pages = self.build(body)
+        self.assertEqual(2, self.section(report, 'block')['page'])
+        self.assertIn('after the block', pages[1])
+
+    def test_a_split_section_reports_its_last_page(self):
+        body = f'<section key="long">{self.lines(150)}</section><section key="after">{self.lines(1, "end")}</section>'
+        report, pages = self.build(body)
+        long = self.section(report, 'long')
+        self.assertEqual(1, long['page'])
+        self.assertEqual(len(pages), long['end_page'])
+        self.assertEqual(len(pages), self.section(report, 'after')['page'])
+
+    def test_space_at_the_foot_of_a_page_is_not_carried_over(self):
+        # 62 lines leave about 34 mm; a 50 mm spacer can't split, so b moves on whatever the space above it.
+        body = (f'<section key="a">{self.lines(62)}</section>'
+                f'<section key="b"><spacer style="height:50"/><p>b</p></section>')
+        plain, _ = self.build(body)
+        for space in (20, 80):
+            spaced, _ = self.build(body, layout={'b': {'space_above': space}})
+            self.assertEqual(2, self.section(spaced, 'b')['page'])
+            self.assertEqual(self.section(plain, 'b')['top_mm'], self.section(spaced, 'b')['top_mm'])
+
+    def test_a_bad_layout_still_prints(self):
+        body = f'<section key="a">{self.lines(3)}</section>'
+        for layout in ({'a': 'x'}, {'a': {'page_break': 'yes', 'space_above': 'lots'}}, {'a': {'space_above': 1e9}},
+                       'nonsense'):
+            report, pages = self.build(body, layout=layout if isinstance(layout, dict) else None)
+            self.assertEqual(1, report.layout_report['pages'])
+
+    def test_a_repeated_key_is_numbered(self):
+        body = f'<section key="a">{self.lines(1)}</section><section key="a">{self.lines(1, "b")}</section>'
+        report, _ = self.build(body)
+        self.assertEqual(['a', 'a#2'], [s['key'] for s in report.layout_report['sections']])
+
+    def test_an_empty_section_is_left_out(self):
+        body = f'<section key="a">{self.lines(1)}</section><section key="empty"></section>'
+        report, _ = self.build(body)
+        self.assertEqual(['a'], [s['key'] for s in report.layout_report['sections']])
+
+    def test_labels_and_flags_are_reported(self):
+        body = f'<section key="items" label="Your items" split="true">{self.lines(1)}</section>'
+        report, _ = self.build(body)
+        self.assertEqual({'key': 'items', 'label': 'Your items', 'split': True, 'break': False},
+                         {k: self.section(report, 'items')[k] for k in ('key', 'label', 'split', 'break')})
