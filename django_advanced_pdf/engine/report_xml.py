@@ -7,7 +7,7 @@ from lxml import etree
 from reportlab.lib.colors import HexColor, black
 from reportlab.lib.units import mm
 from reportlab.platypus import TableStyle, PageBreak, Spacer, Table
-from reportlab.platypus.flowables import PageBreakIfNotEmpty
+from reportlab.platypus.flowables import Flowable, PageBreakIfNotEmpty
 from svglib.svglib import SvgRenderer
 
 from .enhanced_paragraph.enhanced_paragraph import EnhancedParagraph
@@ -584,24 +584,38 @@ class ReportXML(object):
                 return height
             widths = self.process_column_widths(col_widths, table_width)
             # The cells spanning from this row, by their first column: (last column, last row); and the columns
-            # inside a span, which ReportLab gives no height of their own.
+            # inside a span over rows, and inside one across columns, which ReportLab sizes as below.
             spans = {}
-            covered = set()
+            in_row_span = set()
+            in_column_span = set()
             for command in main_styles:
                 if command[0] == 'SPAN' and command[1][1] <= row <= command[2][1]:
-                    covered.update(range(command[1][0], command[2][0] + 1))
+                    columns = range(command[1][0], command[2][0] + 1)
+                    if command[1][1] != command[2][1]:
+                        in_row_span.update(columns)
+                    if command[1][0] != command[2][0]:
+                        in_column_span.update(columns)
                     if command[1][1] == row:
                         spans[command[1][0]] = (command[2][0], command[2][1])
             least = 0
             for column, cell in enumerate(main_data[row][:len(widths)]):
                 last_column, last_row = spans.get(column, (column, row))
-                if (column in covered and column not in spans) or last_row != row:
-                    continue  # inside another cell's span, or spread over the rows it spans
-                horizontal, vertical = self.cell_padding(main_styles, column, row, len(widths))
-                width = sum(widths[column:last_column + 1]) - horizontal
-                content = 0
-                if isinstance(cell, EnhancedParagraph) and width > 0:
-                    content = cell.calc_text_height(avail_width=width)
+                if (column in in_row_span and column not in spans) or last_row != row:
+                    continue  # inside another cell's span over rows, or spread over the rows it spans
+                padding, leading, font_size = self.cell_text_values(main_styles, column, row, len(widths))
+                horizontal, vertical = padding
+                if isinstance(cell, (tuple, list, Flowable)):
+                    if column in in_column_span and column not in spans:
+                        continue  # a flowable inside another cell's span across columns has no height of its own
+                    width = sum(widths[column:last_column + 1]) - horizontal
+                    content = 0
+                    if isinstance(cell, EnhancedParagraph) and width > 0:
+                        content = cell.calc_text_height(avail_width=width)
+                else:
+                    # Text, the empty strings that hold a spanned column's place too: a line of the cell's leading
+                    # for each, but in a row an overflow cell made, where ReportLab makes the leading 1.
+                    lines = len(('' if cell is None else str(cell)).split('\n'))
+                    content = lines * (1 if height == OVERFLOW_ROW else (leading or 1.3 * font_size))
                 # ReportLab gives every cell its padding, whatever it holds.
                 least = max(least, content + vertical)
             return least
@@ -1130,8 +1144,10 @@ class ReportXML(object):
                                                                    col_count=col_count + offset)
 
                 if overflow_gt_height is not None:
-                    fixed_row_height = (self.get_row_height(other_table_styles, other_styles) is not None or
-                                        tr_element.get('row_height') is not None or default_row_height is not None)
+                    first_row_fixed = self.first_row_height_set(tr_element=tr_element,
+                                                                other_table_styles=other_table_styles,
+                                                                other_styles=other_styles,
+                                                                default_row_height=default_row_height)
 
                     display_object, overflow_row_count = self.process_overflow_height(
                         td_element=td_element,
@@ -1153,7 +1169,7 @@ class ReportXML(object):
                         rows_variables=rows_variables,
                         held_cells=held_cells,
                         tr_element=tr_element,
-                        fixed_row_height=fixed_row_height)
+                        first_row_fixed=first_row_fixed)
 
                     if overflow_row_count > 0:
                         overflow_elements.append(td_element)
@@ -1268,6 +1284,29 @@ class ReportXML(object):
                 width = float(col_width)
             return width
         return None
+
+    def first_row_height_set(self, tr_element, other_table_styles, other_styles, default_row_height):
+        """
+        Whether the first row a tr makes has a set height, read before its cells are, where process_tr reads it
+        after: a row_height in the table's or the row's styles so far, the tr's row_height, or the table's
+        default. A cell's style or class, or its overflow_top, overflow_middle or overflow_bottom ones, can add a
+        row_height to the row's styles as the cells are read: one that names a row_height counts, whether the
+        cell is shown or overflows or not, which can only leave more rows whole.
+        """
+        if (self.get_row_height(other_table_styles, other_styles) is not None or
+                tr_element.get('row_height') is not None or default_row_height is not None):
+            return True
+        for td_element in tr_element:
+            if td_element.tag != 'td':
+                continue
+            for prefix in ('', 'overflow_top_', 'overflow_middle_', 'overflow_bottom_'):
+                css = self.get_css_from_style_attribute(tag=td_element, style_tag_name=prefix + 'style',
+                                                        class_tag_name=prefix + 'class')
+                for declaration in css.split(';'):
+                    # as convert_css_to_style reads it
+                    if declaration.split(':')[0].lower().lstrip("\r\n ") == 'row_height':
+                        return True
+        return False
 
     @staticmethod
     def get_row_height(other_table_styles, other_styles):
@@ -1706,27 +1745,43 @@ class ReportXML(object):
         else:
             return float(raw_overflow_gt_height) * mm
 
-    @staticmethod
-    def cell_padding(commands, col, row, column_count):
+    @classmethod
+    def cell_padding(cls, commands, col, row, column_count):
         """
         The padding ReportLab gives the cell at (col, row) under these table style commands, as (left and right
-        together, top and bottom together): the last command covering a side wins, and where none does
-        ReportLab's own, 6 points a side and 3 above and below. An end row of -1 runs on to the table's last
-        row, which is never above this one; a start row counted from the end cannot be placed yet, so it is
-        passed over.
+        together, top and bottom together): see cell_text_values.
         """
-        padding = {'LEFTPADDING': 6, 'RIGHTPADDING': 6, 'TOPPADDING': 3, 'BOTTOMPADDING': 3}
+        return cls.cell_text_values(commands, col, row, column_count)[0]
+
+    @staticmethod
+    def cell_text_values(commands, col, row, column_count):
+        """
+        What ReportLab sizes the cell at (col, row) by under these table style commands: its padding, as (left
+        and right together, top and bottom together), and the leading and font size it gives text. The last
+        command covering a value wins, and where none does ReportLab's own: 6 points a side and 3 above and
+        below, a leading of 12 and a size of 10. An end row of -1 runs on to the table's last row, which is never
+        above this one; a start row counted from the end cannot be placed yet, so it is passed over.
+        """
+        values = {'LEFTPADDING': 6, 'RIGHTPADDING': 6, 'TOPPADDING': 3, 'BOTTOMPADDING': 3, 'LEADING': 12,
+                  'FONTSIZE': 10}
         for command in commands:
-            if command[0] not in padding:
+            op = 'FONTSIZE' if command[0] in ('SIZE', 'FONTSIZE') else command[0]
+            if op not in values and op != 'FONT':
                 continue
             (start_col, start_row), (end_col, end_row) = command[1], command[2]
             if start_row < 0:
                 continue
             start_col, end_col = (column + column_count if column < 0 else column for column in (start_col, end_col))
-            if start_col <= col <= end_col and start_row <= row and (end_row < 0 or row <= end_row):
-                padding[command[0]] = command[3]
-        return (padding['LEFTPADDING'] + padding['RIGHTPADDING'],
-                padding['TOPPADDING'] + padding['BOTTOMPADDING'])
+            if not (start_col <= col <= end_col and start_row <= row and (end_row < 0 or row <= end_row)):
+                continue
+            if op != 'FONT':
+                values[op] = command[3]
+            elif len(command) > 4:
+                # ReportLab's FONT: a name, then a size, and a leading that is otherwise 1.2 times the size.
+                values['FONTSIZE'] = command[4]
+                values['LEADING'] = command[5] if len(command) > 5 else command[4] * 1.2
+        return ((values['LEFTPADDING'] + values['RIGHTPADDING'], values['TOPPADDING'] + values['BOTTOMPADDING']),
+                values['LEADING'], values['FONTSIZE'])
 
     def overflow_cell_paddings(self, styles, tr_element, td_element, start_col, end_col, row_count, column_count):
         """
@@ -1872,6 +1927,45 @@ class ReportXML(object):
                 break
         return working_xml, overflow_row_offset, found_break
 
+    def overflow_row_styles(self, td_element, styles, other_styles, start_col, end_col, row_count, row_span,
+                            rows_xml):
+        """
+        The paragraph style of each of a cell's rows after its first, holding these pieces, as
+        process_over_flow_xml gives them: the cell's own styles and its overflow_middle class, or for a row
+        holding the last piece its overflow_bottom class, added in turn to what the rows before added. Worked out
+        on copies, so styles and other_styles are left as they are.
+        """
+        first_row = row_count + 1
+
+        def may_cover(command):
+            """Whether a table style command can cover the cell's column in these rows, as a paragraph style reads
+            it (EnhancedParagraphStyle.is_valid_css_row)."""
+            if len(command) < 4:
+                return False
+            (start_column, start_row), (end_column, end_row) = command[1][:2], command[2][:2]
+            if not all(isinstance(value, (int, float)) for value in (start_column, start_row, end_column, end_row)):
+                return False
+            if (start_column, start_row, end_column, end_row) == (0, 0, -1, -1):
+                return True
+            return end_row >= first_row and ((start_column == 0 and end_column == -1) or
+                                             start_column <= start_col <= end_column)
+
+        # Only those are read again, with each row's own added to them.
+        commands = [command for command in styles if may_cover(command)]
+        other_styles = dict(other_styles)
+        row_styles = []
+        for offset, row_xml in enumerate(rows_xml):
+            position = 'bottom' if row_xml == rows_xml[-1] else 'middle'
+            row = first_row + offset
+            for names in (('style', 'class'), ('overflow_%s_style' % position, 'overflow_%s_class' % position)):
+                self.process_css_for_table(tag=td_element, styles=commands, other_styles=other_styles,
+                                           start_col=start_col, start_row=row, end_col=end_col,
+                                           end_row=row + row_span - 1, style_tag_name=names[0],
+                                           class_tag_name=names[1])
+            row_styles.append(self.process_css_for_table_paragraph_style(css=commands, other_styles=other_styles,
+                                                                         row_count=row, col_count=start_col))
+        return row_styles
+
     def least_row_height(self, xml, style, column_width, paddings):
         """
         The least a row holding this XML in a cell of this width can be, in points, with any of these paddings:
@@ -1881,51 +1975,67 @@ class ReportXML(object):
         least = min(vertical for _, vertical in paddings)
         return EnhancedParagraph(xml, style, css_classes=self.styles).calc_text_height(avail_width=widest) + least
 
-    def overflow_pieces_to_cut(self, cell_xml, parts, raw_parts, held_working_tags, style, avail_width,
-                               column_width, overflow_gt_height, paddings, room):
+    def overflow_pieces_to_cut(self, cell_xml, parts, raw_parts, held_working_tags, style, later_styles,
+                               avail_width, column_width, overflow_gt_height, paddings, room, first_row_fixed):
         """
-        Which of split_cell's pieces to cut into their lines, by index. split_cell cuts a cell at its <br/>s so
-        that a page can break between the pieces, but a piece with no <br/> in it is never cut, and a row it
-        leaves taller than the room a row has on any page (overflow_row_room) can never be laid out: the whole
-        document fails. A piece that leaves such a row is cut, and only one: the first row's, the piece that
-        takes it past overflow_gt_height; a later row's, the piece that is the row. Each row is measured at
-        the least it can print (least_row_height) in the columns the cell lands in, column_width wide, so a row
-        that could print is never cut. Which pieces are in the first row is found at avail_width, as
-        process_overflow_height finds it.
+        Which of split_cell's pieces to cut into their lines, by index, with the paragraph style each piece is
+        in. split_cell cuts a cell at its <br/>s so that a page can break between the pieces, but a piece with
+        no <br/> in it is never cut, and a row it leaves taller than the room a row has on any page
+        (overflow_row_room) can never be laid out: the whole document fails. A piece that leaves such a row is
+        cut, and only one: the first row's, the piece that takes it past overflow_gt_height; a later row's, the
+        piece that is the row. Each row is measured at the least it can print (least_row_height), in its own
+        paragraph style, in the columns the cell lands in, column_width wide, so a row that could print is never
+        cut. Which pieces are in the first row is found at avail_width, as process_overflow_height finds it.
+        The first row's piece is left whole where that row's height is set (first_row_fixed), and the later
+        rows are each sized by what they hold. later_styles(rows_xml) gives the later rows' styles
+        (overflow_row_styles).
         """
-        every = list(paddings.values())
-        narrowest = column_width - max(horizontal for horizontal, _ in every)
-        most = max(vertical for _, vertical in every)
-        # A row holds no more than the whole cell, plus the <br/> the first row ends with.
-        cell = EnhancedParagraph(cell_xml, style, css_classes=self.styles)
-        if cell.calc_text_height(avail_width=narrowest) + style.leading + most <= room:
-            return set()
-
         working_xml, in_first_row, found_break = self.gather_first_row(
             parts=parts, raw_parts=raw_parts, held_working_tags=held_working_tags, style=style,
             avail_width=avail_width, overflow_gt_height=overflow_gt_height, alt_method=False)
         if not found_break or in_first_row == len(parts):
             # the cell is left in one row, whole
+            piece_styles = [style] * len(parts)
+            if first_row_fixed:
+                return set(), piece_styles
             whole = self.least_row_height(cell_xml, style, column_width, [paddings['whole']])
-            return {in_first_row - 1} if whole > room else set()
+            return ({in_first_row - 1} if whole > room else set()), piece_styles
+        piece_styles = [style] * in_first_row + later_styles(parts[in_first_row:])
+
+        every = list(paddings.values())
+        narrowest = column_width - max(horizontal for horizontal, _ in every)
+        most = max(vertical for _, vertical in every)
+        # A row holds no more than the whole cell, plus the <br/> the first row ends with, in any of the styles.
+        distinct = {}
+        for piece_style in piece_styles:
+            distinct.setdefault(tuple(sorted((key, repr(value)) for key, value in vars(piece_style).items()
+                                             if key != 'name')), piece_style)
+        if all(EnhancedParagraph(cell_xml, piece_style, css_classes=self.styles).calc_text_height(
+                avail_width=narrowest) + piece_style.leading + most <= room for piece_style in distinct.values()):
+            return set(), piece_styles
+
         cuts = set()
-        if self.least_row_height(working_xml, style, column_width, [paddings['first']]) > room:
+        if not first_row_fixed and self.least_row_height(working_xml, style, column_width,
+                                                         [paddings['first']]) > room:
             cuts.add(in_first_row - 1)
         for index in range(in_first_row, len(parts)):
             position = 'bottom' if index == len(parts) - 1 else 'middle'
-            if self.least_row_height(parts[index], style, column_width, [paddings[position]]) > room:
+            if self.least_row_height(parts[index], piece_styles[index], column_width, [paddings[position]]) > room:
                 cuts.add(index)
-        return cuts
+        return cuts, piece_styles
 
-    def cut_pieces_into_lines(self, parts, raw_parts, held_working_tags, cuts, style, line_width):
-        """split_cell's pieces with each of those cut (by index) in its lines, as split_part_into_lines cuts it."""
+    def cut_pieces_into_lines(self, parts, raw_parts, held_working_tags, cuts, piece_styles, line_width):
+        """
+        split_cell's pieces with each of those cut (by index) in its lines, as split_part_into_lines cuts it in
+        the style of the row it is in.
+        """
         new_parts, new_raw_parts, new_working_tags = [], [], []
         open_tags = []
         for index, (part, raw_part, working_tags) in enumerate(zip(parts, raw_parts, held_working_tags)):
             lines = None
             if index in cuts:
-                lines = self.split_part_into_lines(raw_part=raw_part, open_tags=open_tags, style=style,
-                                                   width=line_width)
+                lines = self.split_part_into_lines(raw_part=raw_part, open_tags=open_tags,
+                                                   style=piece_styles[index], width=line_width)
             if lines:
                 for line_part, line_raw_part, line_open_tags in lines:
                     new_parts.append(line_part)
@@ -1941,7 +2051,7 @@ class ReportXML(object):
     def process_overflow_height(self, td_element, index, overflow_gt_height, xml, style, other_styles,
                                 col_widths, table_width, col_span,
                                 styles, offset, col_count, row_count, row_span, row_data, overflow_rows,
-                                rows_variables, held_cells, tr_element=None, fixed_row_height=False):
+                                rows_variables, held_cells, tr_element=None, first_row_fixed=False):
         widths = self.process_column_widths(col_widths, table_width)
         overflow_gt_height = self.get_overflow_overflow_gt_height(raw_overflow_gt_height=overflow_gt_height,
                                                                   held_cells=held_cells,
@@ -1961,8 +2071,7 @@ class ReportXML(object):
         xml, overflow_rows_xml, raw_parts, held_working_tags, alt_method = self.split_cell(
             xml=xml, overflow_length=0, overflow_size=overflow_gt_height)
 
-        # A row of a fixed height is that height whatever it holds, so cutting it could only change how it looks.
-        room = None if alt_method or fixed_row_height else self.overflow_row_room()
+        room = None if alt_method else self.overflow_row_room()
         if room is not None:
             # The width of the columns the cell lands in. avail_width is measured from its place among its row's
             # cells, which a span before it in the row moves, and is kept for the first row, as it always was.
@@ -1972,16 +2081,25 @@ class ReportXML(object):
                                                    end_col=col_count + offset + col_span - 1,
                                                    row_count=row_count, column_count=len(widths))
             parts = [xml] + overflow_rows_xml
-            cuts = self.overflow_pieces_to_cut(cell_xml=cell_xml, parts=parts, raw_parts=raw_parts,
-                                               held_working_tags=held_working_tags, style=style,
-                                               avail_width=avail_width, column_width=column_width,
-                                               overflow_gt_height=overflow_gt_height, paddings=paddings, room=room)
+
+            def later_styles(rows_xml):
+                return self.overflow_row_styles(td_element=td_element, styles=styles, other_styles=other_styles,
+                                                start_col=col_count + offset,
+                                                end_col=col_count + offset + col_span - 1,
+                                                row_count=row_count, row_span=row_span, rows_xml=rows_xml)
+
+            # A row of a set height is that height whatever it holds, so cutting the first row's piece could only
+            # change how it looks; the rows after are each sized by what they hold.
+            cuts, piece_styles = self.overflow_pieces_to_cut(
+                cell_xml=cell_xml, parts=parts, raw_parts=raw_parts, held_working_tags=held_working_tags,
+                style=style, later_styles=later_styles, avail_width=avail_width, column_width=column_width,
+                overflow_gt_height=overflow_gt_height, paddings=paddings, room=room, first_row_fixed=first_row_fixed)
             if cuts:
                 # Cut where the lines wrap in the narrowest of the cell's rows, so none wraps again where it lands.
                 line_width = column_width - max(paddings[position][0] for position in ('first', 'middle', 'bottom'))
                 xml, overflow_rows_xml, raw_parts, held_working_tags = self.cut_pieces_into_lines(
                     parts=parts, raw_parts=raw_parts, held_working_tags=held_working_tags, cuts=cuts,
-                    style=style, line_width=line_width)
+                    piece_styles=piece_styles, line_width=line_width)
 
         working_xml, overflow_row_offset, found_break = self.gather_first_row(
             parts=[xml] + overflow_rows_xml, raw_parts=raw_parts, held_working_tags=held_working_tags,

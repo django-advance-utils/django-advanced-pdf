@@ -1178,16 +1178,20 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         return [re.findall(pattern, page.get_text()) for page in document]
 
     @staticmethod
-    def paragraph(piece):
+    def paragraph(piece, font_size=None):
+        """The piece as a cell's paragraph, in a font_size set as a style's font_size sets it."""
         from django_advanced_pdf.engine.enhanced_paragraph.enhanced_paragraph import EnhancedParagraph
         from django_advanced_pdf.engine.enhanced_paragraph.style import EnhancedParagraphStyle
 
-        return EnhancedParagraph(f'<td>{piece}</td>'.encode(), EnhancedParagraphStyle('p'))
+        style = EnhancedParagraphStyle('p')
+        if font_size is not None:
+            style.fontSize, style.leading = font_size, font_size * 1.3
+        return EnhancedParagraph(f'<td>{piece}</td>'.encode(), style)
 
     @classmethod
-    def wrapped(cls, piece, width):
+    def wrapped(cls, piece, width, font_size=None):
         """The piece's lines as ReportLab wraps it whole at this width."""
-        lines = cls.paragraph(piece).break_lines(width).lines
+        lines = cls.paragraph(piece, font_size).break_lines(width).lines
         if lines and isinstance(lines[0], tuple):
             return [' '.join(words).strip() for _, words in lines]
         return [''.join(word.text for word in line.words).strip() for line in lines]
@@ -1351,6 +1355,33 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assertEqual(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
         self.assertEqual([piece.split()], self.words(document))
 
+    def test_the_rows_before_take_their_plain_text_lines(self):
+        """
+        As above, after a row of 30 lines of plain text, which ReportLab gives a line of its leading each.
+        """
+        piece = self.piece(540)
+        text = '\n'.join(f'text{number}' for number in range(30))
+        kwargs = {'table_head': '<header><tr row_height="40"><td>Header</td><td>h</td></tr></header>',
+                  'before_rows': f'<tr><td>{text}</td><td>x</td></tr>'}
+        self.assert_under_a_frame(piece)
+        self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
+        pages = self.words(self.build(piece, **kwargs))
+        self.assertEqual(piece.split(), [word for page in pages for word in page])
+
+    def test_the_rows_an_overflow_cell_made_before_give_their_empty_cells_a_leading_of_one(self):
+        """
+        Before the piece, a cell of 40 lines cut into 39 rows, beside the empty cells ReportLab gives a leading of
+        1 in rows an overflow cell made: 480pt in all. The piece, about 100mm, fits what is left of the first
+        page, though not a later page under the 212mm header, which only later pages repeat. It is left whole.
+        """
+        piece = self.piece(180)
+        lines = '<br/>'.join(f'line{number}' for number in range(40))
+        kwargs = {'table_head': '<header output="0"><tr row_height="212"><td>Header</td><td>h</td></tr></header>',
+                  'before_rows': f'<tr><td>Before</td><td overflow_gt_height="10" user_html="true" '
+                                 f'style="top_padding:0;bottom_padding:0;"><![CDATA[{lines}]]></td></tr>'}
+        document = self.assert_left_whole(piece, **kwargs)
+        self.assertEqual([piece.split()], [page for page in self.words(document) if page])
+
     def test_a_later_page_is_the_continuation_pages_height(self):
         """
         Continuation pages 70mm shorter, 207mm: after a 200mm row the piece, about 230mm, does not fit what is
@@ -1490,6 +1521,77 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         second = self.piece(600)
         document = self.build(None, xml=self.two_cell_document(second))
         self.assertEqual(second.split(), [word for page in self.words(document) for word in page])
+
+    LATER_FONT = '<style> first {left_padding:1;right_padding:2;} later {%s} </style>'
+
+    def test_a_later_piece_in_a_smaller_font_is_left_whole(self):
+        """
+        The rows after the first are in a 5pt font: the piece after the first row's, which would make a row
+        taller than a page in the first row's 10pt, makes one of about 120mm in its own. It is left whole.
+        """
+        long = self.piece(900)
+        self.assertGreater(self.paragraph(long).calc_text_height(140 * mm), self.FRAME)
+        style = self.LATER_FONT % 'font_size:5;'
+        piece = f'{self.piece(60, "first")}<br/>{long}'
+        document = self.build(piece, style=style)
+        self.assertEqual(self.layout(self.build(piece, cut=False, style=style)), self.layout(document))
+        self.assertEqual(long.split(), [word for page in self.words(document) for word in page])
+
+    def test_a_later_piece_in_a_larger_font_is_cut(self):
+        """
+        The rows after the first are in a 12pt font: the piece after the first row's, about 200mm in the first
+        row's 10pt, makes a row taller than a page in its own. It is cut into its lines as they wrap in 12pt.
+        """
+        long = self.piece(420)
+        self.assert_under_a_frame(long)
+        style = self.LATER_FONT % 'left_padding:3;right_padding:3;font_size:12;'
+        piece = f'{self.piece(60, "first")}<br/>{long}'
+        with self.assertRaises(LayoutError):
+            self.build(piece, cut=False, style=style)
+        lines = [text for page in self.cell_lines(self.build(piece, style=style)) for text, _ in page
+                 if text.startswith('word')]
+        self.assertEqual(self.wrapped(long, 134 * mm, font_size=12), lines)
+
+    def test_a_set_height_in_a_later_cells_style_leaves_the_first_row_whole(self):
+        """
+        A cell after the piece's sets its row's height, which the row takes once all its cells are read: the
+        piece, in the first row, is left whole.
+        """
+        piece = self.piece(1500)
+        xml = f"""
+        <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
+                  border_top_first="10" border_bottom_first="10" border_left_first="10"
+                  border_top_continuation="10" border_bottom_continuation="10" border_left_continuation="10">
+            {self.STYLE}
+            <table>
+                <tr><td width="70%" overflow_gt_height="20" overflow_top_class="first" overflow_middle_class="later"
+                        overflow_bottom_class="later" user_html="true"><![CDATA[Heading<br/>{piece}]]></td>
+                    <td width="30%" style="row_height:100;">Item</td></tr>
+            </table>
+        </document>"""
+        self.assertEqual(self.layout(self.build(None, cut=False, xml=xml)), self.layout(self.build(None, xml=xml)))
+
+    def test_a_later_piece_beside_a_first_row_of_a_set_height_is_cut(self):
+        """
+        The row's set height is the first row's: the rows after are each as tall as what they hold, so the
+        piece after the first row's, taller than a page, is cut into its lines.
+        """
+        long = self.piece(1500)
+        piece = f'{self.piece(60, "first")}<br/>{long}'
+        self.assert_cannot_be_laid_out_uncut(piece, row_attributes='row_height="20"')
+        document = self.build(piece, row_attributes='row_height="20"')
+        self.assertEqual(long.split(), [word for page in self.words(document) for word in page])
+
+    def test_a_piece_taller_than_a_page_in_a_section_is_cut(self):
+        """A table in a <section> is laid out in the page flow, as one outside it is: the piece is cut."""
+        piece = self.piece(1500)
+        xml = self.document(piece).replace('<table >', '<section key="items"><table >').replace(
+            '</table>', '</table></section>')
+        self.assertIn('<section key="items">', xml)
+        with self.assertRaises(LayoutError):
+            self.build(None, cut=False, xml=xml)
+        pages = self.words(self.build(None, xml=xml))
+        self.assertEqual(piece.split(), [word for page in pages for word in page])
 
     def test_a_row_of_a_set_height_is_left_whole(self):
         """A row's set height holds whatever it is given, so cutting could only change how it looks."""
