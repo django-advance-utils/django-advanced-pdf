@@ -7,6 +7,7 @@ from lxml import etree
 from reportlab.lib.colors import HexColor, black
 from reportlab.lib.units import mm
 from reportlab.platypus import TableStyle, PageBreak, Spacer, Table
+from reportlab.platypus.flowables import PageBreakIfNotEmpty
 from svglib.svglib import SvgRenderer
 
 from .enhanced_paragraph.enhanced_paragraph import EnhancedParagraph
@@ -21,6 +22,7 @@ from .svg_tools.svg_scaled_renderer import SvgScaledRenderer
 from .utils import DocTemplate, get_page_size_from_element, intcomma_currency, ColumnWidthPercentage, \
     MyTDUserHtmlParser, \
     get_boolean_value, ReportXMLError, ObjectPosition
+from .sections import SectionSpacer, is_true, mark_flowable, section_choice
 from ..pagers.base import BasePager
 from ..pagers.border import BorderPager
 
@@ -37,6 +39,7 @@ PIECE_TOKENS = re.compile(r'<[^<>]*>|&#?\w+;|[%(ws)s]+|[^<&%(ws)s]|[<&]' % {'ws'
 class ReportXML(object):
     pager_types = {'borders': BorderPager}
     default_pager = BasePager
+    doc_template_class = DocTemplate
 
     entities = [
         (u'lsquo', u'‘'),
@@ -73,8 +76,13 @@ class ReportXML(object):
         (u'rsquo', u'’'),
     ]
 
-    def __init__(self, object_lookup=None, pager_kwargs=None, test_mode=False, status_method=None):
+    def __init__(self, object_lookup=None, pager_kwargs=None, test_mode=False, status_method=None, layout=None):
         self.styles = {}
+        # Per-section choices, keyed by a <section>'s key: {'page_break': bool, 'space_above': mm}.
+        self.layout = layout or {}
+        # The sections met while reading the xml, in order, and after a build where each one landed.
+        self.sections = []
+        self.layout_report = None
         if object_lookup is not None:
             self.object_lookup = object_lookup
         else:
@@ -223,6 +231,7 @@ class ReportXML(object):
                                  root_element=root_element)
 
         story = []
+        self.sections = []
         page_width = (pager.page_width() - pager.pageused.left - pager.pageused.right) / mm
         page_height = (pager.page_height() - pager.pageused.top - pager.page_used_bottom()) / mm
         self.page_size = page_size
@@ -234,13 +243,14 @@ class ReportXML(object):
                          top_border=pager.pageused.top,
                          bottom_border=pager.pageused.bottom)
 
-        doc = DocTemplate(heading=title,
-                          pager=pager,
-                          filename=file_buffer,
-                          pagesize=page_size,
-                          pager_blocks=self.pager_blocks)
+        doc = self.doc_template_class(heading=title,
+                                      pager=pager,
+                                      filename=file_buffer,
+                                      pagesize=page_size,
+                                      pager_blocks=self.pager_blocks)
 
         doc.build(story, canvasmaker=self.canvasmaker)
+        self.layout_report = doc.section_report(self.sections) if self.sections else None
 
     @staticmethod
     def get_frame_heights(pager, page_size):
@@ -367,43 +377,121 @@ class ReportXML(object):
 
     def process_xml(self, root_element, story, page_width, page_height, top_border, bottom_border):
         self.styles = {}
-        children = root_element.getchildren()
-
-        for child in children:
-            current_tag = child.tag.lower()
-            if current_tag == "table":
-                table = self.process_table(child,
-                                           table_width=page_width,
-                                           page_height=page_height,
-                                           page_width=page_width,
-                                           top_border=top_border,
-                                           bottom_border=bottom_border,
-                                           flowed=True)
-                if table is not None:
-                    story.append(table)
-
-            elif current_tag == "style":
-                self.process_style_element(child.text)
-            elif current_tag == "p":
-                story.append(self.process_paragraph_element(child))
-            elif current_tag == "page_break":
-                story.append(PageBreak())
-            elif current_tag == "spacer":
-                story.append(self.process_spacer_tag(child))
-            elif current_tag == "obj":
-
-                story.append(self.get_object(element=child,
-                                             page_height=page_height,
-                                             page_width=page_width,
-                                             top_border=top_border,
-                                             bottom_border=bottom_border))
-            elif current_tag == "pagers":
-                self.process_pagers(element=child,
-                                    page_width=page_width,
-                                    page_height=page_height)
+        for child in root_element.getchildren():
+            self.process_element(element=child,
+                                 story=story,
+                                 page_width=page_width,
+                                 page_height=page_height,
+                                 top_border=top_border,
+                                 bottom_border=bottom_border)
 
         if len(story) == 0:
             raise ReportXMLError("No data")
+
+    def process_element(self, element, story, page_width, page_height, top_border, bottom_border):
+        """One top-level element of the xml, appended to the story. A subclass can extend this to add tags."""
+        current_tag = element.tag.lower()
+        if current_tag == "table":
+            table = self.process_table(element,
+                                       table_width=page_width,
+                                       page_height=page_height,
+                                       page_width=page_width,
+                                       top_border=top_border,
+                                       bottom_border=bottom_border,
+                                       flowed=True)
+            if table is not None:
+                story.append(table)
+
+        elif current_tag == "style":
+            self.process_style_element(element.text)
+        elif current_tag == "p":
+            story.append(self.process_paragraph_element(element))
+        elif current_tag == "page_break":
+            story.append(PageBreak())
+        elif current_tag == "spacer":
+            story.append(self.process_spacer_tag(element))
+        elif current_tag == "obj":
+            story.append(self.get_object(element=element,
+                                         page_height=page_height,
+                                         page_width=page_width,
+                                         top_border=top_border,
+                                         bottom_border=bottom_border))
+        elif current_tag == "pagers":
+            self.process_pagers(element=element,
+                                page_width=page_width,
+                                page_height=page_height)
+        elif current_tag == "section":
+            self.process_section(element=element,
+                                 story=story,
+                                 page_width=page_width,
+                                 page_height=page_height,
+                                 top_border=top_border,
+                                 bottom_border=bottom_border)
+
+    def process_section(self, element, story, page_width, page_height, top_border, bottom_border):
+        """A <section key="..." label="..." break="true|false" split="true|false"> around top-level elements.
+
+        Printed with no layout, a section is exactly its children: ``break="true"`` puts the same PageBreak a
+        <page_break/> would. ``self.layout[key]`` can turn that break on or off (``page_break``) and put space
+        above the section (``space_above``, in mm). Every flowable is marked with the key, so the build can
+        report the page each section starts and ends on (``layout_report``).
+
+        Sections do not nest: one inside another prints as part of the outer section, its own break and layout
+        ignored, so every flowable belongs to one section and the report lists them in print order.
+        """
+        if getattr(self, '_in_section', False):
+            for child in element.getchildren():
+                self.process_element(element=child,
+                                     story=story,
+                                     page_width=page_width,
+                                     page_height=page_height,
+                                     top_border=top_border,
+                                     bottom_border=bottom_border)
+            return
+        key = element.get('key') or f'section{len(self.sections) + 1}'
+        taken = {section['key'] for section in self.sections}
+        if key in taken:
+            number = 2
+            while f'{key}#{number}' in taken:
+                number += 1
+            key = f'{key}#{number}'
+
+        content = []
+        self._in_section = True
+        try:
+            for child in element.getchildren():
+                self.process_element(element=child,
+                                     story=content,
+                                     page_width=page_width,
+                                     page_height=page_height,
+                                     top_border=top_border,
+                                     bottom_border=bottom_border)
+        finally:
+            self._in_section = False
+        if not content:
+            return
+
+        default_break = is_true(element.get('break'))
+        choice = section_choice(self.layout.get(key))
+        lead = []
+        if choice['page_break'] is None:
+            if default_break:
+                lead.append(PageBreak())
+        elif choice['page_break']:
+            # Asked for on this print: no blank page when the section already starts one.
+            lead.append(PageBreakIfNotEmpty())
+        if choice['space_above']:
+            lead.append(SectionSpacer(0, choice['space_above'] * mm))
+
+        for flowable in lead:
+            mark_flowable(flowable, key, lead=True)
+        for flowable in content:
+            mark_flowable(flowable, key)
+        story.extend(lead + content)
+        self.sections.append({'key': key,
+                              'label': element.get('label') or key,
+                              'split': is_true(element.get('split')),
+                              'break': default_break})
 
     def process_style_element(self, style_text):
         """
