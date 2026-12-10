@@ -356,7 +356,19 @@ class ReportXML(object):
         <page_break/> would. ``self.layout[key]`` can turn that break on or off (``page_break``) and put space
         above the section (``space_above``, in mm). Every flowable is marked with the key, so the build can
         report the page each section starts and ends on (``layout_report``).
+
+        Sections do not nest: one inside another prints as part of the outer section, its own break and layout
+        ignored, so every flowable belongs to one section and the report lists them in print order.
         """
+        if getattr(self, '_in_section', False):
+            for child in element.getchildren():
+                self.process_element(element=child,
+                                     story=story,
+                                     page_width=page_width,
+                                     page_height=page_height,
+                                     top_border=top_border,
+                                     bottom_border=bottom_border)
+            return
         key = element.get('key') or f'section{len(self.sections) + 1}'
         taken = {section['key'] for section in self.sections}
         if key in taken:
@@ -366,13 +378,17 @@ class ReportXML(object):
             key = f'{key}#{number}'
 
         content = []
-        for child in element.getchildren():
-            self.process_element(element=child,
-                                 story=content,
-                                 page_width=page_width,
-                                 page_height=page_height,
-                                 top_border=top_border,
-                                 bottom_border=bottom_border)
+        self._in_section = True
+        try:
+            for child in element.getchildren():
+                self.process_element(element=child,
+                                     story=content,
+                                     page_width=page_width,
+                                     page_height=page_height,
+                                     top_border=top_border,
+                                     bottom_border=bottom_border)
+        finally:
+            self._in_section = False
         if not content:
             return
 

@@ -1128,6 +1128,16 @@ class SectionTests(unittest.TestCase):
         self.assertEqual(2, report.layout_report['pages'])
         self.assertEqual([1, 2], [s['page'] for s in report.layout_report['sections']])
 
+    def test_a_section_inside_another_prints_as_part_of_it(self):
+        body = (f'<section key="outer">{self.lines(3)}'
+                f'<section key="inner" break="true">{self.lines(3, "inner")}</section>{self.lines(2, "after")}'
+                '</section>')
+        report, pages = self.build(body, layout={'inner': {'page_break': True}})
+        self.assertEqual(1, len(pages))
+        self.assertIn('inner 2', pages[0])
+        self.assertEqual(['outer'], [s['key'] for s in report.layout_report['sections']])
+        self.assertEqual(1, self.section(report, 'outer')['page'])
+
     def test_no_sections_no_report(self):
         report, _ = self.build(self.lines(3))
         self.assertIsNone(report.layout_report)
