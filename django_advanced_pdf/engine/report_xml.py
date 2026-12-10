@@ -1149,6 +1149,10 @@ class ReportXML(object):
                                                                 other_styles=other_styles,
                                                                 default_row_height=default_row_height)
 
+                    row_col_widths = self.row_column_widths(tr_element=tr_element, col_widths=col_widths,
+                                                            row_count=row_count, span=span,
+                                                            hidden_columns=hidden_columns)
+
                     display_object, overflow_row_count = self.process_overflow_height(
                         td_element=td_element,
                         index=index,
@@ -1157,6 +1161,7 @@ class ReportXML(object):
                         style=style,
                         other_styles=other_styles,
                         col_widths=col_widths,
+                        row_col_widths=row_col_widths,
                         table_width=table_width,
                         col_span=col_span,
                         styles=styles,
@@ -1285,13 +1290,60 @@ class ReportXML(object):
             return width
         return None
 
+    def row_column_widths(self, tr_element, col_widths, row_count, span, hidden_columns):
+        """
+        col_widths with the widths the row's cells set (their width attribute) put in. process_tr puts a cell's
+        width in only once it has read the cell, so while a cell is read its own width, and those of the cells
+        after it, are not there yet: in a table's first row, a cell with no other widths beside it would be
+        measured at the table's full width. The cells' columns are found as process_tr finds them, past hidden
+        cells and the rows spanning down into this one. A width a later row sets, or a picture's that widens its
+        column, is not known yet. col_widths and hidden_columns are left as they are.
+        """
+        widths = list(col_widths)
+        hidden = set(hidden_columns)
+        index = -1
+        col_count = 0
+        offset = 0
+        for td_element in tr_element:
+            if td_element.tag != 'td':
+                continue
+            index += 1
+            name = td_element.get('name')
+            if (name is not None and name in hidden) or index in hidden:
+                continue
+            col_span = int(td_element.get('colspan', '1'))
+            if (get_boolean_value(td_element.get('hidden_column')) or
+                    not get_boolean_value(td_element.get('show_column'), default=True)):
+                if name is not None:
+                    hidden.add(name)
+                else:
+                    hidden.update(range(index, index + col_span))
+                continue
+            if td_element.get('hidden'):
+                continue
+            p_offset = span.get('%d-%d' % (row_count, col_count + offset), None)
+            while p_offset is not None and p_offset > 0:
+                offset += p_offset
+                p_offset = span.get('%d-%d' % (row_count, col_count + offset), None)
+            col_index = col_count + offset
+            while len(widths) < col_index + col_span:
+                widths.append(None)
+            width = self.set_column_width(td_element.get('width'))
+            if width is not None:
+                widths[col_index] = width
+            offset += col_span - 1
+            col_count += 1
+        return widths
+
     def first_row_height_set(self, tr_element, other_table_styles, other_styles, default_row_height):
         """
         Whether the first row a tr makes has a set height, read before its cells are, where process_tr reads it
         after: a row_height in the table's or the row's styles so far, the tr's row_height, or the table's
-        default. A cell's style or class, or its overflow_top, overflow_middle or overflow_bottom ones, can add a
-        row_height to the row's styles as the cells are read: one that names a row_height counts, whether the
-        cell is shown or overflows or not, which can only leave more rows whole.
+        default. A cell's style or class, or its overflow_middle or overflow_bottom ones, can add a row_height to
+        the row's styles as the cells are read, and so can the overflow_top ones of an overflow_gt_length cell
+        (overflow_cell); an overflow_gt_height cell's overflow_top ones never reach the row's styles. One that
+        names a row_height counts, whether the cell is shown or overflows or not, which can only leave more rows
+        whole.
         """
         if (self.get_row_height(other_table_styles, other_styles) is not None or
                 tr_element.get('row_height') is not None or default_row_height is not None):
@@ -1299,7 +1351,10 @@ class ReportXML(object):
         for td_element in tr_element:
             if td_element.tag != 'td':
                 continue
-            for prefix in ('', 'overflow_top_', 'overflow_middle_', 'overflow_bottom_'):
+            prefixes = ['', 'overflow_middle_', 'overflow_bottom_']
+            if td_element.get('overflow_gt_height') is None and int(td_element.get('overflow_gt_length', 0)):
+                prefixes.append('overflow_top_')
+            for prefix in prefixes:
                 css = self.get_css_from_style_attribute(tag=td_element, style_tag_name=prefix + 'style',
                                                         class_tag_name=prefix + 'class')
                 for declaration in css.split(';'):
@@ -2051,7 +2106,8 @@ class ReportXML(object):
     def process_overflow_height(self, td_element, index, overflow_gt_height, xml, style, other_styles,
                                 col_widths, table_width, col_span,
                                 styles, offset, col_count, row_count, row_span, row_data, overflow_rows,
-                                rows_variables, held_cells, tr_element=None, first_row_fixed=False):
+                                rows_variables, held_cells, tr_element=None, first_row_fixed=False,
+                                row_col_widths=None):
         widths = self.process_column_widths(col_widths, table_width)
         overflow_gt_height = self.get_overflow_overflow_gt_height(raw_overflow_gt_height=overflow_gt_height,
                                                                   held_cells=held_cells,
@@ -2073,13 +2129,16 @@ class ReportXML(object):
 
         room = None if alt_method else self.overflow_row_room()
         if room is not None:
-            # The width of the columns the cell lands in. avail_width is measured from its place among its row's
-            # cells, which a span before it in the row moves, and is kept for the first row, as it always was.
-            column_width = sum(widths[col_count + offset:col_count + offset + col_span])
+            # The width of the columns the cell lands in, with the widths its row's cells set
+            # (row_column_widths). avail_width is measured from its place among its row's cells, which a span
+            # before it in the row moves, without them, and is kept for the first row, as it always was.
+            row_widths = widths if row_col_widths is None else self.process_column_widths(row_col_widths,
+                                                                                          table_width)
+            column_width = sum(row_widths[col_count + offset:col_count + offset + col_span])
             paddings = self.overflow_cell_paddings(styles=styles, tr_element=tr_element, td_element=td_element,
                                                    start_col=col_count + offset,
                                                    end_col=col_count + offset + col_span - 1,
-                                                   row_count=row_count, column_count=len(widths))
+                                                   row_count=row_count, column_count=len(row_widths))
             parts = [xml] + overflow_rows_xml
 
             def later_styles(rows_xml):

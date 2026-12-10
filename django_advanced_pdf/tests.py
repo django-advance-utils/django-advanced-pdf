@@ -1119,7 +1119,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
 
     @classmethod
     def document(cls, piece, before_rows='', first_top=10, continuation_top=10, pagers='', table_attributes='',
-                 table_head='', row_attributes='', style=None):
+                 table_head='', row_attributes='', style=None, bottom_class='later', cell_attributes=''):
         return f"""
         <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
                   border_top_first="{first_top}" border_bottom_first="10" border_left_first="10"
@@ -1132,7 +1132,8 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
                 {before_rows}
                 <tr {row_attributes}><td width="30%">Item</td>
                     <td width="70%" overflow_gt_height="20" overflow_top_class="first" overflow_middle_class="later"
-                        overflow_bottom_class="later" user_html="true"><![CDATA[Heading<br/>{piece}]]></td></tr>
+                        overflow_bottom_class="{bottom_class}" user_html="true" {cell_attributes}
+                        ><![CDATA[Heading<br/>{piece}]]></td></tr>
             </table>
         </document>"""
 
@@ -1551,6 +1552,85 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         lines = [text for page in self.cell_lines(self.build(piece, style=style)) for text, _ in page
                  if text.startswith('word')]
         self.assertEqual(self.wrapped(long, 134 * mm, font_size=12), lines)
+
+    def test_a_last_piece_in_a_smaller_bottom_class_is_left_whole(self):
+        """
+        The last row is in the cell's overflow_bottom class, a 5pt font, and the rows between in its
+        overflow_middle one, the first row's 10pt: the last piece makes a row of about 120mm in its own. It is
+        left whole.
+        """
+        long = self.piece(900)
+        self.assertGreater(self.paragraph(long).calc_text_height(140 * mm), self.FRAME)
+        style = ('<style> first {left_padding:1;right_padding:2;} later {left_padding:3;right_padding:3;} '
+                 'small {left_padding:3;right_padding:3;font_size:5;} </style>')
+        piece = f'{self.piece(60, "first")}<br/>{long}'
+        document = self.build(piece, style=style, bottom_class='small')
+        self.assertEqual(self.layout(self.build(piece, cut=False, style=style, bottom_class='small')),
+                         self.layout(document))
+        self.assertEqual(long.split(), [word for page in self.words(document) for word in page])
+
+    def test_a_later_piece_in_the_cells_own_smaller_font_is_left_whole(self):
+        """
+        A cell with no overflow classes, in a 5pt font of its own style: its rows after the first are in it too,
+        and the piece after the first row's makes a row of about 120mm in it. It is left whole.
+        """
+        long = self.piece(900)
+        self.assertGreater(self.paragraph(long).calc_text_height(140 * mm), self.FRAME)
+        piece = f'{self.piece(200, "first")}<br/>{long}'
+        xml = f"""
+        <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
+                  border_top_first="10" border_bottom_first="10" border_left_first="10"
+                  border_top_continuation="10" border_bottom_continuation="10" border_left_continuation="10">
+            <table>
+                <tr><td width="30%">Item</td>
+                    <td width="70%" overflow_gt_height="20" style="font_size:5;" user_html="true"
+                        ><![CDATA[Heading<br/>{piece}]]></td></tr>
+            </table>
+        </document>"""
+        document = self.build(None, xml=xml)
+        self.assertGreater(len(self.words(document, r'first\d+')[0]), 0)
+        self.assertEqual(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
+        self.assertEqual(long.split(), [word for page in self.words(document) for word in page])
+
+    def test_a_cell_first_in_the_tables_first_row_is_cut_at_its_own_width(self):
+        """
+        In a table's first row the widths are set by its cells, and a cell's is not there while the cell is read:
+        the cell first in the row, 70% of the table whether by its own width or by the 30% of the cell after
+        it, is cut where its lines wrap at that width, not at the table's.
+        """
+        piece = ' '.join(f'w{number}' + 'x' * (number % 7) for number in range(1500))
+        cells = 'overflow_gt_height="20" overflow_top_class="first" overflow_middle_class="later" ' \
+                'overflow_bottom_class="later" user_html="true"'
+        for first, second in (('width="70%"', ''), ('', 'width="30%"')):
+            with self.subTest(first=first, second=second):
+                xml = f"""
+                <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
+                          border_top_first="10" border_bottom_first="10" border_left_first="10"
+                          border_top_continuation="10" border_bottom_continuation="10"
+                          border_left_continuation="10">
+                    {self.STYLE}
+                    <table>
+                        <tr><td {first} {cells}><![CDATA[Heading<br/>{piece}]]></td>
+                            <td {second}>Item</td></tr>
+                    </table>
+                </document>"""
+                with self.assertRaises(LayoutError):
+                    self.build(None, cut=False, xml=xml)
+                document = self.build(None, xml=xml)
+                lines = [''.join(span['text'] for span in line['spans']).strip()
+                         for page in document for block in page.get_text('dict')['blocks']
+                         for line in block.get('lines', [])]
+                self.assertEqual(self.wrapped(piece, 134 * mm), [line for line in lines if line.startswith('w')])
+
+    def test_an_overflow_top_height_never_reaches_the_row(self):
+        """
+        An overflow_gt_height cell's overflow_top style is applied to its first row's cell, never to the row, so
+        a row_height in it sets no height: the piece taller than a page is cut, and prints.
+        """
+        piece = self.piece(1500)
+        kwargs = {'cell_attributes': 'overflow_top_style="row_height:20;"'}
+        self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
+        self.assertEqual(piece.split(), [word for page in self.words(self.build(piece, **kwargs)) for word in page])
 
     def test_a_set_height_in_a_later_cells_style_leaves_the_first_row_whole(self):
         """
