@@ -1167,6 +1167,21 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
             pages.append(lines)
         return pages
 
+    def assert_same(self, expected, got, at=()):
+        """
+        assertEqual for long lists of lines, words or pages, failing at the first difference with where it is.
+        unittest diffs the whole of two unequal lists before it cuts the diff to maxDiff, which for these can take
+        minutes, outside the build's alarm.
+        """
+        if expected == got:
+            return
+        if isinstance(expected, list) and isinstance(got, list):
+            for index, (first, second) in enumerate(zip(expected, got)):
+                if first != second:
+                    return self.assert_same(first, second, at + (index,))
+            self.fail(f'at {list(at)}: {len(expected)} items != {len(got)}')
+        self.fail(f'at {list(at)}: {expected!r} != {got!r}')
+
     @staticmethod
     def layout(document):
         """Each page's words, with where each is, to a tenth of a point."""
@@ -1222,7 +1237,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assertGreater(len(pages), 1)
         self.assertTrue(all(pages))
         printed = [text for page in pages for text, _ in page]
-        self.assertEqual(self.wrapped(piece, 134 * mm), printed)
+        self.assert_same(self.wrapped(piece, 134 * mm), printed)
         self.assertNotEqual(self.wrapped(piece, 137 * mm), printed)
 
     def test_a_piece_of_about_a_page_prints_across_pages(self):
@@ -1234,7 +1249,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assert_under_a_frame(piece)
         self.assert_cannot_be_laid_out_uncut(piece)
         pages = self.words(self.build(piece))
-        self.assertEqual(piece.split(), [word for page in pages for word in page])
+        self.assert_same(piece.split(), [word for page in pages for word in page])
         self.assertTrue(all(pages))
 
     def test_the_pager_blocks_take_their_room_from_every_page(self):
@@ -1245,7 +1260,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assert_under_a_frame(piece)
         self.assert_cannot_be_laid_out_uncut(piece, pagers=pagers)
         pages = self.words(self.build(piece, pagers=pagers))
-        self.assertEqual(piece.split(), [word for page in pages for word in page])
+        self.assert_same(piece.split(), [word for page in pages for word in page])
 
     def test_the_rows_padding_narrows_its_lines(self):
         """
@@ -1261,7 +1276,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assertLess(self.paragraph(piece).calc_text_height(140 * mm) + 6, self.FRAME)
         self.assert_cannot_be_laid_out_uncut(f'{piece}<br/>tail', style=style)
         pages = self.words(self.build(f'{piece}<br/>tail', style=style))
-        self.assertEqual(piece.split(), [word for page in pages for word in page])
+        self.assert_same(piece.split(), [word for page in pages for word in page])
 
     def test_the_rows_padding_above_and_below_takes_room(self):
         """
@@ -1277,7 +1292,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assertLess(self.paragraph(piece).calc_text_height(134 * mm) + 12, self.FRAME)
         self.assert_cannot_be_laid_out_uncut(f'{piece}<br/>tail', style=style)
         pages = self.words(self.build(f'{piece}<br/>tail', style=style))
-        self.assertEqual(piece.split(), [word for page in pages for word in page])
+        self.assert_same(piece.split(), [word for page in pages for word in page])
 
     def test_a_later_page_has_the_repeated_header_less(self):
         """
@@ -1290,7 +1305,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assert_under_a_frame(piece)
         self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
         pages = self.words(self.build(piece, **kwargs))
-        self.assertEqual(piece.split(), [word for page in pages for word in page])
+        self.assert_same(piece.split(), [word for page in pages for word in page])
 
     def test_the_rows_before_take_at_least_what_their_text_needs(self):
         """
@@ -1304,7 +1319,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assert_under_a_frame(piece)
         self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
         pages = self.words(self.build(piece, **kwargs))
-        self.assertEqual(piece.split(), [word for page in pages for word in page])
+        self.assert_same(piece.split(), [word for page in pages for word in page])
 
     def test_the_rows_before_take_their_padding(self):
         """As above, after a row of one line padded by 20mm above and below."""
@@ -1314,7 +1329,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assert_under_a_frame(piece)
         self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
         pages = self.words(self.build(piece, **kwargs))
-        self.assertEqual(piece.split(), [word for page in pages for word in page])
+        self.assert_same(piece.split(), [word for page in pages for word in page])
 
     def test_the_rows_before_take_their_text_at_their_columns_width(self):
         """
@@ -1329,7 +1344,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assert_under_a_frame(piece)
         self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
         pages = self.words(self.build(piece, **kwargs))
-        self.assertEqual(piece.split(), [word for page in pages for word in page])
+        self.assert_same(piece.split(), [word for page in pages for word in page])
 
     def test_a_cell_spread_over_rows_is_not_counted_in_its_first(self):
         """
@@ -1353,8 +1368,8 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         </document>"""
         self.assertNotEqual(self.wrapped(piece, 134 * mm), self.wrapped(piece, 137 * mm))
         document = self.build(None, xml=xml)
-        self.assertEqual(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
-        self.assertEqual([piece.split()], self.words(document))
+        self.assert_same(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
+        self.assert_same([piece.split()], self.words(document))
 
     def test_the_rows_before_take_their_plain_text_lines(self):
         """
@@ -1367,7 +1382,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assert_under_a_frame(piece)
         self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
         pages = self.words(self.build(piece, **kwargs))
-        self.assertEqual(piece.split(), [word for page in pages for word in page])
+        self.assert_same(piece.split(), [word for page in pages for word in page])
 
     def test_the_rows_an_overflow_cell_made_before_give_their_empty_cells_a_leading_of_one(self):
         """
@@ -1381,7 +1396,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
                   'before_rows': f'<tr><td>Before</td><td overflow_gt_height="10" user_html="true" '
                                  f'style="top_padding:0;bottom_padding:0;"><![CDATA[{lines}]]></td></tr>'}
         document = self.assert_left_whole(piece, **kwargs)
-        self.assertEqual([piece.split()], [page for page in self.words(document) if page])
+        self.assert_same([piece.split()], [page for page in self.words(document) if page])
 
     def test_a_later_page_is_the_continuation_pages_height(self):
         """
@@ -1393,13 +1408,13 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assert_under_a_frame(piece)
         self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
         pages = self.words(self.build(piece, **kwargs))
-        self.assertEqual(piece.split(), [word for page in pages for word in page])
+        self.assert_same(piece.split(), [word for page in pages for word in page])
 
     def assert_left_whole(self, piece, **kwargs):
         """The piece is laid out word for word where main lays it out, and a cut would have shown."""
         self.assertNotEqual(self.wrapped(piece, 134 * mm), self.wrapped(piece, 137 * mm))
         document = self.build(piece, **kwargs)
-        self.assertEqual(self.layout(self.build(piece, cut=False, **kwargs)), self.layout(document))
+        self.assert_same(self.layout(self.build(piece, cut=False, **kwargs)), self.layout(document))
         return document
 
     def test_a_piece_that_fits_a_page_is_left_whole(self):
@@ -1409,19 +1424,19 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         """
         piece = self.piece(400)
         pages = self.words(self.assert_left_whole(piece, before_rows='<tr row_height="200"><td>r1</td><td>x</td></tr>'))
-        self.assertEqual([[], piece.split()], pages)
+        self.assert_same([[], piece.split()], pages)
 
     def test_a_piece_that_fits_only_the_taller_first_page_is_left_whole(self):
         """Continuation pages 70mm shorter: the table's first row, about 230mm, fits the first page."""
         piece = self.piece(500)
         pages = self.words(self.assert_left_whole(piece, continuation_top=80))
-        self.assertEqual([piece.split()], pages)
+        self.assert_same([piece.split()], pages)
 
     def test_a_piece_that_fits_only_the_taller_continuation_page_moves_on_whole(self):
         """The first page 70mm shorter: the table's first row, about 230mm, moves on whole to the second page."""
         piece = self.piece(500)
         pages = self.words(self.assert_left_whole(piece, first_top=80))
-        self.assertEqual([[], piece.split()], pages)
+        self.assert_same([[], piece.split()], pages)
 
     def test_only_the_piece_taller_than_a_page_is_cut(self):
         """
@@ -1432,9 +1447,9 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         document = self.build(f'{long}<br/>{after}')
         long_pages = self.words(document, r'long\d+')
         after_pages = self.words(document, r'after\d+')
-        self.assertEqual(long.split(), [word for page in long_pages for word in page])
+        self.assert_same(long.split(), [word for page in long_pages for word in page])
         last_long_page = max(number for number, page in enumerate(long_pages) if page)
-        self.assertEqual(after.split(), after_pages[last_long_page + 1])
+        self.assert_same(after.split(), after_pages[last_long_page + 1])
         # The long piece left room on its last page for some of the lines of the one after.
         last_long_line = max(word[3] for word in document[last_long_page].get_text('words')
                              if word[4].startswith('long'))
@@ -1448,8 +1463,8 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         first, long = self.piece(400, 'first'), self.piece(1000, 'long')
         self.assertNotEqual(self.wrapped(first, 134 * mm), self.wrapped(first, 137 * mm))
         lines = [text for page in self.cell_lines(self.build(f'{first}<br/>{long}')) for text, _ in page]
-        self.assertEqual(self.wrapped(first, 137 * mm), [text for text in lines if text.startswith('first')])
-        self.assertEqual(long.split(), ' '.join(text for text in lines if text.startswith('long')).split())
+        self.assert_same(self.wrapped(first, 137 * mm), [text for text in lines if text.startswith('first')])
+        self.assert_same(long.split(), ' '.join(text for text in lines if text.startswith('long')).split())
 
     def test_a_word_wider_than_a_line_starts_on_the_line_it_follows(self):
         """
@@ -1461,7 +1476,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assertTrue(any(re.match(r'a\d+ b\d+ z', line) for line in wrapped))
         pages = self.cell_lines(self.build(piece))
         self.assertGreater(len(pages), 1)
-        self.assertEqual(wrapped, [text for page in pages for text, _ in page])
+        self.assert_same(wrapped, [text for page in pages for text, _ in page])
 
     def test_markup_open_at_a_cut_carries_on_into_the_next_line(self):
         """A bold run across the page break is bold on both pages, and what follows it is not."""
@@ -1475,7 +1490,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assertTrue(all(fonts == {'Helvetica-Bold'} for fonts in bold_lines))
         self.assertTrue(plain_lines)
         self.assertTrue(all(fonts == {'Helvetica'} for fonts in plain_lines))
-        self.assertEqual(bold.split() + plain.split(), ' '.join(text for text, _ in lines).split())
+        self.assert_same(bold.split() + plain.split(), ' '.join(text for text, _ in lines).split())
 
     def test_a_word_wider_than_a_line_is_cut_within_the_word(self):
         """Text with no spaces, as a list joined by commas, is cut where ReportLab splits the word."""
@@ -1483,8 +1498,8 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         pages = self.cell_lines(self.build(piece))
         self.assertGreater(len(pages), 1)
         printed = [text for page in pages for text, _ in page]
-        self.assertEqual(piece, ''.join(printed))
-        self.assertEqual(self.wrapped(piece, 134 * mm), printed)
+        self.assert_same(piece, ''.join(printed))
+        self.assert_same(self.wrapped(piece, 134 * mm), printed)
 
     @classmethod
     def two_cell_document(cls, second, first_lines=12):
@@ -1504,24 +1519,24 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         """Every line of both cells prints, though the second has more rows than the first."""
         second = '<br/>'.join(f'word{number}' for number in range(60))
         document = self.build(None, xml=self.two_cell_document(second))
-        self.assertEqual([f'first{number}' for number in range(12)],
+        self.assert_same([f'first{number}' for number in range(12)],
                          [word for page in self.words(document, r'first\d+') for word in page])
-        self.assertEqual(second.split('<br/>'), [word for page in self.words(document) for word in page])
+        self.assert_same(second.split('<br/>'), [word for page in self.words(document) for word in page])
 
     def test_a_first_overflow_cell_keeps_rows_past_the_seconds(self):
         """Every line of both cells prints, though the first has more rows than the second."""
         document = self.build(None, xml=self.two_cell_document('<br/>'.join(f'word{number}' for number in range(4)),
                                                                first_lines=60))
-        self.assertEqual([f'first{number}' for number in range(60)],
+        self.assert_same([f'first{number}' for number in range(60)],
                          [word for page in self.words(document, r'first\d+') for word in page])
-        self.assertEqual([f'word{number}' for number in range(4)],
+        self.assert_same([f'word{number}' for number in range(4)],
                          [word for page in self.words(document) for word in page])
 
     def test_a_second_overflow_cell_keeps_its_piece_taller_than_a_page(self):
         """Every word of a piece taller than a page in the second cell prints, cut into its lines."""
         second = self.piece(600)
         document = self.build(None, xml=self.two_cell_document(second))
-        self.assertEqual(second.split(), [word for page in self.words(document) for word in page])
+        self.assert_same(second.split(), [word for page in self.words(document) for word in page])
 
     LATER_FONT = '<style> first {left_padding:1;right_padding:2;} later {%s} </style>'
 
@@ -1535,8 +1550,8 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         style = self.LATER_FONT % 'font_size:5;'
         piece = f'{self.piece(60, "first")}<br/>{long}'
         document = self.build(piece, style=style)
-        self.assertEqual(self.layout(self.build(piece, cut=False, style=style)), self.layout(document))
-        self.assertEqual(long.split(), [word for page in self.words(document) for word in page])
+        self.assert_same(self.layout(self.build(piece, cut=False, style=style)), self.layout(document))
+        self.assert_same(long.split(), [word for page in self.words(document) for word in page])
 
     def test_a_later_piece_in_a_larger_font_is_cut(self):
         """
@@ -1551,7 +1566,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
             self.build(piece, cut=False, style=style)
         lines = [text for page in self.cell_lines(self.build(piece, style=style)) for text, _ in page
                  if text.startswith('word')]
-        self.assertEqual(self.wrapped(long, 134 * mm, font_size=12), lines)
+        self.assert_same(self.wrapped(long, 134 * mm, font_size=12), lines)
 
     def test_a_last_piece_in_a_smaller_bottom_class_is_left_whole(self):
         """
@@ -1565,9 +1580,9 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
                  'small {left_padding:3;right_padding:3;font_size:5;} </style>')
         piece = f'{self.piece(60, "first")}<br/>{long}'
         document = self.build(piece, style=style, bottom_class='small')
-        self.assertEqual(self.layout(self.build(piece, cut=False, style=style, bottom_class='small')),
+        self.assert_same(self.layout(self.build(piece, cut=False, style=style, bottom_class='small')),
                          self.layout(document))
-        self.assertEqual(long.split(), [word for page in self.words(document) for word in page])
+        self.assert_same(long.split(), [word for page in self.words(document) for word in page])
 
     def test_a_later_piece_in_the_cells_own_smaller_font_is_left_whole(self):
         """
@@ -1589,8 +1604,8 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         </document>"""
         document = self.build(None, xml=xml)
         self.assertGreater(len(self.words(document, r'first\d+')[0]), 0)
-        self.assertEqual(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
-        self.assertEqual(long.split(), [word for page in self.words(document) for word in page])
+        self.assert_same(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
+        self.assert_same(long.split(), [word for page in self.words(document) for word in page])
 
     @classmethod
     def first_row_document(cls, rows):
@@ -1638,7 +1653,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
                 lines = [''.join(span['text'] for span in line['spans']).strip()
                          for page in document for block in page.get_text('dict')['blocks']
                          for line in block.get('lines', [])]
-                self.assertEqual(self.wrapped(piece, 134 * mm), [line for line in lines if line.startswith('w')])
+                self.assert_same(self.wrapped(piece, 134 * mm), [line for line in lines if line.startswith('w')])
 
     def test_a_cell_first_in_the_tables_first_row_whose_pieces_all_fit_lays_out_as_main_does(self):
         """
@@ -1665,12 +1680,12 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
             with self.subTest(row=row[:60]):
                 xml = self.first_row_document(row)
                 document = self.build(None, xml=xml)
-                self.assertEqual(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
-                self.assertEqual(piece.replace('<br/>', ' ').split(),
+                self.assert_same(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
+                self.assert_same(piece.replace('<br/>', ' ').split(),
                                  [word for page in self.words(document, r'p\d+w\d+') for word in page])
                 starts = {word[4]: word[0] for page in document for word in page.get_text('words')}
                 first_row = [round(starts[f'p{number}w0'] / mm - 10) == 1 for number in range(len(pieces))]
-                self.assertEqual([True] * expected + [False] * (len(pieces) - expected), first_row)
+                self.assert_same([True] * expected + [False] * (len(pieces) - expected), first_row)
 
     def test_a_row_height_in_a_later_rows_style_leaves_the_first_row_as_main_prints_it(self):
         """
@@ -1683,7 +1698,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         for name in ('overflow_middle_style', 'overflow_bottom_style'):
             with self.subTest(name):
                 kwargs = {'cell_attributes': f'{name}="row_height:20;"'}
-                self.assertEqual(self.layout(self.build(piece, cut=False, **kwargs)),
+                self.assert_same(self.layout(self.build(piece, cut=False, **kwargs)),
                                  self.layout(self.build(piece, **kwargs)))
 
     def test_a_row_height_in_a_length_split_cells_top_style_leaves_the_first_row_as_main_prints_it(self):
@@ -1699,7 +1714,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
             self.build(None, cut=False, xml=self.first_row_document(f'<tr>{wide}{unset}</tr>'))
         top_set = length_split.format('overflow_top_style="row_height:20;"')
         xml = self.first_row_document(f'<tr>{wide}{top_set}</tr>')
-        self.assertEqual(self.layout(self.build(None, cut=False, xml=xml)), self.layout(self.build(None, xml=xml)))
+        self.assert_same(self.layout(self.build(None, cut=False, xml=xml)), self.layout(self.build(None, xml=xml)))
 
     def test_an_overflow_top_height_never_reaches_the_row(self):
         """
@@ -1709,7 +1724,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         piece = self.piece(1500)
         kwargs = {'cell_attributes': 'overflow_top_style="row_height:20;"'}
         self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
-        self.assertEqual(piece.split(), [word for page in self.words(self.build(piece, **kwargs)) for word in page])
+        self.assert_same(piece.split(), [word for page in self.words(self.build(piece, **kwargs)) for word in page])
 
     def test_a_set_height_in_a_later_cells_style_leaves_the_first_row_whole(self):
         """
@@ -1728,7 +1743,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
                     <td width="30%" style="row_height:100;">Item</td></tr>
             </table>
         </document>"""
-        self.assertEqual(self.layout(self.build(None, cut=False, xml=xml)), self.layout(self.build(None, xml=xml)))
+        self.assert_same(self.layout(self.build(None, cut=False, xml=xml)), self.layout(self.build(None, xml=xml)))
 
     def test_a_later_piece_beside_a_first_row_of_a_set_height_is_cut(self):
         """
@@ -1739,7 +1754,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         piece = f'{self.piece(60, "first")}<br/>{long}'
         self.assert_cannot_be_laid_out_uncut(piece, row_attributes='row_height="20"')
         document = self.build(piece, row_attributes='row_height="20"')
-        self.assertEqual(long.split(), [word for page in self.words(document) for word in page])
+        self.assert_same(long.split(), [word for page in self.words(document) for word in page])
 
     def test_a_piece_taller_than_a_page_in_a_section_is_cut(self):
         """A table in a <section> is laid out in the page flow, as one outside it is: the piece is cut."""
@@ -1750,7 +1765,7 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         with self.assertRaises(LayoutError):
             self.build(None, cut=False, xml=xml)
         pages = self.words(self.build(None, xml=xml))
-        self.assertEqual(piece.split(), [word for page in pages for word in page])
+        self.assert_same(piece.split(), [word for page in pages for word in page])
 
     def test_a_row_of_a_set_height_is_left_whole(self):
         """A row's set height holds whatever it is given, so cutting could only change how it looks."""
