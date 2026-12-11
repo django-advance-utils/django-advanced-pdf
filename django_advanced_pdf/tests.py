@@ -1278,6 +1278,87 @@ class SectionTests(unittest.TestCase):
         _, same = self.build(body, layout={'a': {'font_scale': 1}})
         self.assertEqual(plain, same)
 
+    def test_a_row_taller_than_a_page_carries_on_over_the_next(self):
+        # One row ReportLab can't split: it used to stop the whole print with a LayoutError.
+        text = ' '.join(f'word{n}' for n in range(900))
+        body = ('<style>ruled { line_below:1; }</style><section key="t"><table><tr><td width="40%">before</td><td/></tr>'
+                f'<tr class="ruled"><td user_html="true"><![CDATA[{text}]]></td><td>right</td></tr>'
+                '<tr><td colspan="2">after</td></tr></table></section>')
+        for scale in (1, 1.4, 2):
+            report, pdf = self.build_bytes(body, layout={'t': {'font_scale': scale}})
+            with fitz.open('pdf', pdf) as document:
+                words = [word[4] for page in document for word in page.get_text('words')]
+                bottoms = [word[3] for page in document for word in page.get_text('words')]
+                height = document[0].rect.height
+                rules = sum(1 for page in document for drawing in page.get_drawings())
+            self.assertGreater(report.layout_report['pages'], 1)
+            # Every word once and in order, none off the paper, and the row's line under its last part only.
+            self.assertEqual([f'word{n}' for n in range(900)], [word for word in words if word.startswith('word')])
+            self.assertEqual(1, words.count('right'))
+            self.assertEqual('after', words[-1])
+            self.assertLess(max(bottoms), height)
+            self.assertEqual(1, rules)
+
+    def test_a_tall_continuation_row_carries_on_too(self):
+        # A long cell already cut into rows (overflow_gt_height), one of those still taller than a page.
+        text = 'start<br/>' + ' '.join(f'word{n}' for n in range(900)) + '<br/>finish'
+        body = ('<section key="t"><table><header><tr><td width="40%">Heading</td><td/></tr></header>'
+                f'<tr><td overflow_gt_height="5" user_html="true"><![CDATA[{text}]]></td><td>right</td></tr>'
+                '</table></section>')
+        for scale in (1, 1.4):
+            _, pdf = self.build_bytes(body, layout={'t': {'font_scale': scale}})
+            with fitz.open('pdf', pdf) as document:
+                words = [word[4] for page in document for word in page.get_text('words')]
+            self.assertEqual([f'word{n}' for n in range(900)], [word for word in words if word.startswith('word')])
+            self.assertIn('finish', words)
+
+    def test_a_tall_row_with_a_column_span_keeps_its_span(self):
+        text = ' '.join(f'word{n}' for n in range(2500))
+        body = (f'<section key="t"><table><tr><td width="20%">a</td><td>b</td></tr>'
+                f'<tr><td colspan="2" user_html="true"><![CDATA[{text}]]></td></tr></table></section>')
+        _, pdf = self.build_bytes(body)
+        with fitz.open('pdf', pdf) as document:
+            words = [w for page in document for w in page.get_text('words') if w[4].startswith('word')]
+            widths = [max(w[2] for w in page.get_text('words')) for page in list(document)[1:3]]  # it starts on page 2
+        self.assertEqual(2500, len(words))
+        self.assertAlmostEqual(widths[0], widths[1], delta=30)
+
+    def keep(self, before, rows, as_table=False):
+        kept = self.lines(rows, 'kept')
+        if as_table:
+            kept = '<table>' + ''.join(f'<tr><td>kept {n}</td></tr>' for n in range(rows)) + '</table>'
+        body = (f'<section key="a">{self.lines(before)}</section><section key="b">{kept}</section>'
+                f'<section key="c">{self.lines(1, "end")}</section>')
+        report, pages = self.build(body, layout={'b': {'keep': True}})
+        for n in range(rows):  # nothing is ever lost
+            self.assertEqual(1, ''.join(pages).split('\n').count(f'kept {n}'), n)
+        return self.section(report, 'b'), report
+
+    def test_keep_leaves_a_section_that_fits_as_it_is(self):
+        section, _ = self.keep(5, 5)
+        self.assertEqual({'fit': 1}, section['kept'])
+
+    def test_keep_shrinks_a_section_that_nearly_fits_on_to_its_page(self):
+        for as_table, before, rows in ((False, 45, 28), (True, 45, 18)):
+            section, _ = self.keep(before, rows, as_table)
+            self.assertEqual((1, 1), (section['page'], section['end_page']))
+            self.assertLess(section['kept']['fit'], 1)
+            self.assertGreaterEqual(section['kept']['fit'], 0.85)
+
+    def test_keep_flows_a_section_that_is_too_tall_and_says_by_how_much(self):
+        for as_table in (False, True):
+            section, _ = self.keep(45, 90, as_table)
+            self.assertEqual(1, section['page'])
+            self.assertGreater(section['end_page'], 1)
+            self.assertGreater(section['kept']['short_mm'], 0)
+
+    def test_keep_moves_on_a_section_whose_first_block_cannot_start(self):
+        body = (f'<section key="a">{self.lines(62)}</section>'
+                f'<section key="b"><spacer style="height:60"/><p>kept</p></section>')
+        report, pages = self.build(body, layout={'b': {'keep': True}})
+        self.assertEqual(2, self.section(report, 'b')['page'])
+        self.assertIn('kept', pages[1])
+
     def test_a_bad_layout_still_prints(self):
         body = f'<section key="a">{self.lines(3)}</section>'
         for layout in ({'a': 'x'}, {'a': {'page_break': 'yes', 'space_above': 'lots'}}, {'a': {'space_above': 1e9}},

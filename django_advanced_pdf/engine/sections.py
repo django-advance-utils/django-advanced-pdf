@@ -8,13 +8,16 @@ the build the report says the page each section starts and ends on, and how far 
 import copy
 
 from reportlab.lib.units import mm
-from reportlab.platypus import ActionFlowable, PageBreak, Paragraph, Spacer, Table
+from reportlab.platypus import ActionFlowable, KeepInFrame, PageBreak, Paragraph, Spacer, Table
+from reportlab.platypus.flowables import _listWrapOn
 
 # Space above a section is limited so a hand-edited layout can't push a section off every page.
 MAX_SPACE_ABOVE_MM = 100
 # How much larger or smaller a section's text may print.
 MIN_FONT_SCALE = 0.5
 MAX_FONT_SCALE = 2.0
+# How small a section kept on its page may be shrunk to fit it.
+MIN_FIT_SCALE = 0.85
 
 SECTION_KEY = '_section_key'
 SECTION_LEAD = '_section_lead'
@@ -27,7 +30,8 @@ def is_true(value):
 def section_choice(choice):
     """A section's layout, checked: ``page_break`` True, False or None (the template's own), ``space_above`` in mm,
     0 to MAX_SPACE_ABOVE_MM, and ``font_scale``, MIN_FONT_SCALE to MAX_FONT_SCALE (1 is the template's own size).
-    Anything else is ignored, so a bad layout still prints."""
+    ``keep``, True, keeps the section on the page it starts on where it can be (KeepOnPage). Anything else is
+    ignored, so a bad layout still prints."""
     choice = choice if isinstance(choice, dict) else {}
     page_break = choice.get('page_break')
     if not isinstance(page_break, bool):
@@ -40,7 +44,8 @@ def section_choice(choice):
     if isinstance(scale, bool) or not isinstance(scale, (int, float)) or scale != scale:
         scale = 1.0
     scale = min(max(float(scale), MIN_FONT_SCALE), MAX_FONT_SCALE)
-    return {'page_break': page_break, 'space_above': space, 'font_scale': scale}
+    return {'page_break': page_break, 'space_above': space, 'font_scale': scale,
+            'keep': choice.get('keep') is True}
 
 
 def mark_flowable(flowable, key, lead=False):
@@ -117,6 +122,34 @@ def _scale_command(command, scale):
             and isinstance(command[4], (int, float)):  # ('FONT', start, end, name, size[, leading])
         return command[:4] + tuple(v * scale if isinstance(v, (int, float)) else v for v in command[4:])
     return command
+
+
+class KeepOnPage(KeepInFrame):
+    """A section kept on the page it starts on: printed as it is if it fits the room left, shrunk to fit if that
+    takes it no smaller than MIN_FIT_SCALE, and otherwise handed back to flow on as if it had not been kept, so
+    nothing is ever lost. ``outcome`` says which: ``{'fit': scale}`` or ``{'short_mm': how much too tall}``."""
+
+    def __init__(self, content, outcome):
+        super().__init__(0, 0, content, mode='shrink', fakeWidth=False)
+        self.outcome = outcome
+
+    def wrap(self, availWidth, availHeight):
+        _, needed = _listWrapOn(self._content, availWidth, self.canv, fakeWidth=False)
+        self.outcome.clear()
+        if needed * MIN_FIT_SCALE > availHeight:
+            self.outcome['short_mm'] = round((needed * MIN_FIT_SCALE - availHeight) / mm, 1)
+            return availWidth, needed  # too tall: the frame asks split()
+        size = super().wrap(availWidth, availHeight)
+        self.outcome['fit'] = round(1 / getattr(self, '_scale', 1.0), 3)
+        return size
+
+    def split(self, availWidth, availHeight):
+        # The first part handed back has to fit where it is, or be a break.
+        first, rest = self._content[0], list(self._content[1:])
+        if first.wrapOn(self.canv, availWidth, availHeight)[1] <= availHeight:
+            return [first] + rest
+        parts = first.splitOn(self.canv, availWidth, availHeight)
+        return list(parts) + rest if parts else [ActionFlowable('frameEnd'), first] + rest
 
 
 class SectionRecorder:

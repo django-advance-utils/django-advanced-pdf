@@ -5,7 +5,7 @@ from io import StringIO, BytesIO
 from lxml import etree
 from reportlab.lib.colors import HexColor, black
 from reportlab.lib.units import mm
-from reportlab.platypus import TableStyle, PageBreak, Spacer, Table
+from reportlab.platypus import ActionFlowable, TableStyle, PageBreak, Spacer, Table
 from reportlab.platypus.flowables import PageBreakIfNotEmpty
 from svglib.svglib import SvgRenderer
 
@@ -21,7 +21,7 @@ from .svg_tools.svg_scaled_renderer import SvgScaledRenderer
 from .utils import DocTemplate, get_page_size_from_element, intcomma_currency, ColumnWidthPercentage, \
     MyTDUserHtmlParser, \
     get_boolean_value, ReportXMLError, ObjectPosition
-from .sections import SectionSpacer, is_true, mark_flowable, scale_text, section_choice
+from .sections import KeepOnPage, SectionSpacer, is_true, mark_flowable, scale_text, section_choice
 from ..pagers.base import BasePager
 from ..pagers.border import BorderPager
 
@@ -357,7 +357,8 @@ class ReportXML(object):
         <page_break/> would. ``self.layout[key]`` can turn that break on or off (``page_break``), put space
         above the section (``space_above``, in mm) and print its text larger or smaller (``font_scale``): every
         font size and line spacing in it, with widths, pictures and lines left as they are, so the text wraps
-        afresh. Every flowable is marked with the key, so the build can report the page each section starts and
+        afresh. ``keep`` holds the section on the page it starts on, shrunk a little if need be, unless it is too
+        tall (``KeepOnPage``). Every flowable is marked with the key, so the build can report the page each section starts and
         ends on (``layout_report``).
 
         Sections do not nest: one inside another prints as part of the outer section, its own break and layout
@@ -408,6 +409,11 @@ class ReportXML(object):
         if choice['space_above']:
             lead.append(SectionSpacer(0, choice['space_above'] * mm))
 
+        outcome = {}
+        if choice['keep'] and not any(isinstance(flowable, (ActionFlowable, PageBreak)) for flowable in content):
+            for flowable in content:  # marked too, for when they are handed back to flow on
+                mark_flowable(flowable, key)
+            content = [KeepOnPage(content, outcome)]
         for flowable in lead:
             mark_flowable(flowable, key, lead=True)
         for flowable in content:
@@ -416,7 +422,8 @@ class ReportXML(object):
         self.sections.append({'key': key,
                               'label': element.get('label') or key,
                               'split': is_true(element.get('split')),
-                              'break': default_break})
+                              'break': default_break,
+                              'kept': outcome})
 
     def process_style_element(self, style_text):
         """
