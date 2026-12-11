@@ -1,3 +1,5 @@
+import copy
+
 from reportlab import rl_config
 from reportlab.lib.rl_accel import fp_str
 from reportlab.lib.utils import annotateException, flatten
@@ -108,6 +110,8 @@ class EnhancedTable(Table):
         # how many rows it starts with that are not data: repeated rows, header and kept header
         self._kept_header_inserted = False
         self._leading_rows = 0
+        # Set by sections.scale_text: a row may have outgrown the page (_split_tall_row)
+        self.split_tall_rows = False
         self.check_break = check_break
         no_split_cmds = self._calc_nosplit_positions(_calc_row_splits)
 
@@ -323,6 +327,117 @@ class EnhancedTable(Table):
         return (self.initial and not self._kept_header_inserted and self.repeatRows < n and
                 (getattr(self, '_postponed', False) or self._moving_on_cannot_help(availHeight, doInRowSplit)))
 
+    def _split_tall_row(self, availHeight, doInRowSplit):
+        """
+        The last resort before ReportLab's "too large" error: a row taller than any page is made into two, its
+        paragraphs split where this page ends and the rest of them carried on in a new row below. Pictures and
+        anything else that can't split stay in the first. Returns True when the row was split, with the table's
+        rows, styles and commands updated to match, so the table can then be split between the two.
+
+        Only for a table whose text a section has resized (``split_tall_rows``): its long cells were cut to fit a page
+        as they were read, at the template's size. Only where moving the table on cannot help, and only for the first row that does not fit.
+        """
+        if not self.split_tall_rows:
+            return False
+        if not (getattr(self, '_postponed', False) or self._moving_on_cannot_help(availHeight, doInRowSplit)):
+            return False
+        used = 0
+        for row, height in enumerate(self._rowHeights):
+            footer_index = self.footers_index[row]
+            room = availHeight - used - (self.footers[footer_index].rows_height if footer_index is not None else 0)
+            if height > room:
+                break
+            used += height
+        else:
+            return False
+        fixed_height = self._argH[row]  # None, or negative (OVERFLOW_ROW), where the row is as tall as its content
+        if row < self.repeatRows or (fixed_height is not None and fixed_height >= 0):
+            return False
+
+        top, rest, split = [], [], False
+        for col, (value, style) in enumerate(zip(self._cellvalues[row], self._cellStyles[row])):
+            parts = list(value) if isinstance(value, (list, tuple)) else [value]
+            if len(parts) != 1 or not isinstance(parts[0], Paragraph):
+                if isinstance(value, string_types) or value is None or \
+                        self._cell_height(parts, col, row, style) <= room:
+                    top.append(value)
+                    rest.append('')
+                    continue
+                return False  # too tall, and not text
+            width = self._cell_width(col, row) - style.leftPadding - style.rightPadding
+            space = room - style.topPadding - style.bottomPadding - rl_config._FUZZ
+            canv = getattr(self, 'canv', None)
+            if parts[0].wrapOn(canv, width, space)[1] <= space:
+                top.append(value)
+                rest.append('')
+                continue
+            pieces = parts[0].splitOn(canv, width, space)
+            if len(pieces) != 2:
+                return False
+            top.append((pieces[0],))
+            rest.append((pieces[1],))
+            split = True
+        if not split:
+            return False
+        self._insert_row_after(row, top, rest)
+        return True
+
+    def _cell_width(self, col, row):
+        span = (self._spanRanges.get((col, row)) if self._spanCmds else None) or (col, row, col, row)
+        return sum(self._colWidths[span[0]:span[2] + 1])
+
+    def _cell_height(self, parts, col, row, style):
+        canv = getattr(self, 'canv', None)
+        height = sum(part.wrapOn(canv, self._cell_width(col, row), 0xfffffff)[1] for part in parts
+                     if hasattr(part, 'wrapOn'))
+        return height + style.topPadding + style.bottomPadding
+
+    def _insert_row_after(self, row, top, rest):
+        """Row ``row`` becomes two: ``top`` in its place and ``rest`` below it, styled as it was."""
+        count = len(self._cellvalues)
+
+        def after(rows, value):
+            rows = list(rows)
+            return rows[:row + 1] + [value] + rows[row + 1:]
+
+        def moved(command):
+            """The command for the rows as they are now: one, or two where it must not run across the split."""
+            name, (sc, sr), (ec, er) = command[:3]
+            if isinstance(sr, string_types) or isinstance(er, string_types):
+                return [command]
+            sr, er = sorted((sr + count if sr < 0 else sr, er + count if er < 0 else er))
+            if not sr <= row <= er:
+                by = 1 if sr > row else 0
+                ranges = [(sr + by, er + by)]
+            elif name == 'LINEBELOW':  # no line between the halves
+                ranges = [(sr, row - 1), (row + 1, er + 1)]
+            elif name == 'LINEABOVE':
+                ranges = [(sr, row), (row + 2, er + 1)]
+            elif name == 'NOSPLIT' or (name == 'SPAN' and sr == row):
+                ranges = [(sr, row), (row + 1, er + 1)]
+            else:
+                ranges = [(sr, er + 1)]
+            return [(name, (sc, first), (ec, last)) + tuple(command[3:]) for first, last in ranges if first <= last]
+
+        self._cellvalues = after(self._cellvalues, rest)
+        self._cellvalues[row] = top
+        self._cellStyles = after(self._cellStyles, [copy.copy(style) for style in self._cellStyles[row]])
+        self._argH = after(self._argH, self._argH[row])
+        for name in ('variables', 'properties', 'headers_index', 'footers_index'):
+            values = getattr(self, name)
+            setattr(self, name, after(values, values[row]))
+        self.keep_with_next = after(self.keep_with_next, self.keep_with_next[row])
+        self.keep_with_next[row] = KEEP_TYPE_NA
+        if self.keep_header_rows:
+            # It can stop short of the last rows, and the split counts back from its end to find the kept header
+            kept = list(self.keep_header_rows)
+            self.keep_header_rows = after(kept + [None] * (count - len(kept)), None)
+        for name in ('_linecmds', '_bkgrndcmds', '_spanCmds', '_nosplitCmds'):
+            setattr(self, name, [new for command in getattr(self, name) for new in moved(command)])
+        self._nrows = count + 1
+        self._rowHeights = self._argH
+        self._calc(self.availWidth or sum(self._colWidths), 0xfffffff)
+
     # noinspection DuplicatedCode
     def _splitRows(self, availHeight, doInRowSplit=0):
 
@@ -346,6 +461,8 @@ class EnhancedTable(Table):
             if ((getattr(self, '_postponed', False) or self._moving_on_cannot_help(availHeight, doInRowSplit))
                     and self.repeatRows < forced_split < lim):
                 n = forced_split
+            elif self._split_tall_row(availHeight, doInRowSplit):
+                return self._splitRows(availHeight, doInRowSplit)
             else:
                 return []
         if n == lim:  # No splitting required
@@ -374,6 +491,8 @@ class EnhancedTable(Table):
                 # Even the single following row cannot be made to fit. Refuse the split and
                 # let ReportLab postpone the table / raise a clear "too large" error rather
                 # than spinning. Returning [] avoids an infinite loop.
+                if self._split_tall_row(availHeight, doInRowSplit):
+                    return self._splitRows(availHeight, doInRowSplit)
                 return []
 
         r0_end = n
@@ -740,6 +859,7 @@ class EnhancedTable(Table):
         if header_rows:
             r1._add_offset_commands(repeat_rows, header_row_styles)
 
+        r0.split_tall_rows = r1.split_tall_rows = self.split_tall_rows
         r0.hAlign = r1.hAlign = self.hAlign
         r0.vAlign = r1.vAlign = self.vAlign
         self.onSplit(r0)
