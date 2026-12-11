@@ -1592,28 +1592,46 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
         self.assertEqual(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
         self.assertEqual(long.split(), [word for page in self.words(document) for word in page])
 
-    def test_a_cell_first_in_the_tables_first_row_is_cut_at_its_own_width(self):
+    @classmethod
+    def first_row_document(cls, rows):
+        """A table of these rows alone: no widths but those its cells set, in the first row it has."""
+        return f"""
+        <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
+                  border_top_first="10" border_bottom_first="10" border_left_first="10"
+                  border_top_continuation="10" border_bottom_continuation="10" border_left_continuation="10">
+            {cls.STYLE}
+            <table>{rows}</table>
+        </document>"""
+
+    @staticmethod
+    def overflow_td(piece, attributes=''):
+        return (f'<td {attributes} overflow_gt_height="20" overflow_top_class="first" overflow_middle_class="later" '
+                f'overflow_bottom_class="later" user_html="true"><![CDATA[Heading<br/>{piece}]]></td>')
+
+    def test_a_cell_in_the_tables_first_row_is_cut_at_its_rows_widths(self):
         """
         In a table's first row the widths are set by its cells, and a cell's is not there while the cell is read:
-        the cell first in the row, 70% of the table whether by its own width or by the 30% of the cell after
-        it, is cut where its lines wrap at that width, not at the table's.
+        the cell, 70% of the table, is cut where its lines wrap at that width, not at the table's. It is 70% by
+        its own width, or by the 30% of the cell after it; after a cell spread over two columns, or one spread down
+        from the row above; and before a cell that is hidden, or whose column is, which takes no column.
         """
         piece = ' '.join(f'w{number}' + 'x' * (number % 7) for number in range(1500))
-        cells = 'overflow_gt_height="20" overflow_top_class="first" overflow_middle_class="later" ' \
-                'overflow_bottom_class="later" user_html="true"'
-        for first, second in (('width="70%"', ''), ('', 'width="30%"')):
-            with self.subTest(first=first, second=second):
-                xml = f"""
-                <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
-                          border_top_first="10" border_bottom_first="10" border_left_first="10"
-                          border_top_continuation="10" border_bottom_continuation="10"
-                          border_left_continuation="10">
-                    {self.STYLE}
-                    <table>
-                        <tr><td {first} {cells}><![CDATA[Heading<br/>{piece}]]></td>
-                            <td {second}>Item</td></tr>
-                    </table>
-                </document>"""
+        wide = self.overflow_td(piece, 'width="70%"')
+        plain = self.overflow_td(piece)
+        rows = {
+            'its own width': f'<tr>{wide}<td>Item</td></tr>',
+            'the width of the cell after it': f'<tr>{plain}<td width="30%">Item</td></tr>',
+            'a cell spread over two columns before it': (
+                f'<tr><td colspan="2" width="10%">A</td>{wide}<td width="10%">Item</td></tr>'),
+            'a cell spread down from the row above': (
+                f'<tr><td rowspan="2">R</td><td>x</td><td>y</td></tr><tr>{wide}<td width="20%">Item</td></tr>'),
+            'a hidden cell after it': f'<tr>{plain}<td hidden="true" width="50%">H</td><td width="30%">Item</td></tr>',
+            'a hidden column after it': (
+                f'<tr>{plain}<td show_column="false" width="50%">H</td><td width="30%">Item</td></tr>'),
+        }
+        for name, row in rows.items():
+            with self.subTest(name):
+                xml = self.first_row_document(row)
                 with self.assertRaises(LayoutError):
                     self.build(None, cut=False, xml=xml)
                 document = self.build(None, xml=xml)
@@ -1621,6 +1639,67 @@ class OverflowPieceTallerThanAPageTests(unittest.TestCase):
                          for page in document for block in page.get_text('dict')['blocks']
                          for line in block.get('lines', [])]
                 self.assertEqual(self.wrapped(piece, 134 * mm), [line for line in lines if line.startswith('w')])
+
+    def test_a_cell_first_in_the_tables_first_row_whose_pieces_all_fit_lays_out_as_main_does(self):
+        """
+        Which pieces are in the first row is found at the width main finds it at, whatever the row's cells set.
+        For a cell first in a table's first row, that is the table's width, the only width known when it is read:
+        the first row takes pieces until the one that takes it past overflow_gt_height, measured at that width.
+        Pieces of 15 words end the first row at another piece at the cell's own width. The first row's pieces
+        start at its overflow_top class's 1mm padding, and the later rows' at their 3mm.
+        """
+        pieces = [self.piece(15, f'p{number}w') for number in range(8)]
+
+        def in_first_row(width):
+            for count in range(1, len(pieces) + 1):
+                if self.paragraph('<br/>'.join(['Heading'] + pieces[:count])).calc_text_height(width) > 20 * mm:
+                    return count
+            return len(pieces)
+
+        expected = in_first_row(200 * mm)
+        self.assertNotEqual(expected, in_first_row(140 * mm))
+        piece = '<br/>'.join(pieces)
+        wide = self.overflow_td(piece, 'width="70%"')
+        plain = self.overflow_td(piece)
+        for row in (f'<tr>{wide}<td>Item</td></tr>', f'<tr>{plain}<td width="30%">Item</td></tr>'):
+            with self.subTest(row=row[:60]):
+                xml = self.first_row_document(row)
+                document = self.build(None, xml=xml)
+                self.assertEqual(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
+                self.assertEqual(piece.replace('<br/>', ' ').split(),
+                                 [word for page in self.words(document, r'p\d+w\d+') for word in page])
+                starts = {word[4]: word[0] for page in document for word in page.get_text('words')}
+                first_row = [round(starts[f'p{number}w0'] / mm - 10) == 1 for number in range(len(pieces))]
+                self.assertEqual([True] * expected + [False] * (len(pieces) - expected), first_row)
+
+    def test_a_row_height_in_a_later_rows_style_leaves_the_first_row_as_main_prints_it(self):
+        """
+        process_over_flow_xml adds a cell's overflow_middle and overflow_bottom styles to its row's, so a
+        row_height in either is the first row's height as well, which process_tr reads once all the cells are
+        read. The first row's piece, which no page holds, prints at that height as main prints it.
+        """
+        piece = f'{self.piece(1500)}<br/>middle<br/>tail'
+        self.assert_cannot_be_laid_out_uncut(piece)
+        for name in ('overflow_middle_style', 'overflow_bottom_style'):
+            with self.subTest(name):
+                kwargs = {'cell_attributes': f'{name}="row_height:20;"'}
+                self.assertEqual(self.layout(self.build(piece, cut=False, **kwargs)),
+                                 self.layout(self.build(piece, **kwargs)))
+
+    def test_a_row_height_in_a_length_split_cells_top_style_leaves_the_first_row_as_main_prints_it(self):
+        """
+        overflow_cell adds an overflow_gt_length cell's overflow_top style to its row's, so a row_height in it is
+        the row's height, read once all the cells are read: from a cell after the one whose piece no page holds,
+        it leaves that piece printing at that height as main prints it.
+        """
+        wide = self.overflow_td(self.piece(1500), 'width="70%"')
+        length_split = '<td width="30%" overflow_gt_length="5" {}>one<br/>two<br/>three</td>'
+        unset = length_split.format('')
+        with self.assertRaises(LayoutError):
+            self.build(None, cut=False, xml=self.first_row_document(f'<tr>{wide}{unset}</tr>'))
+        top_set = length_split.format('overflow_top_style="row_height:20;"')
+        xml = self.first_row_document(f'<tr>{wide}{top_set}</tr>')
+        self.assertEqual(self.layout(self.build(None, cut=False, xml=xml)), self.layout(self.build(None, xml=xml)))
 
     def test_an_overflow_top_height_never_reaches_the_row(self):
         """
