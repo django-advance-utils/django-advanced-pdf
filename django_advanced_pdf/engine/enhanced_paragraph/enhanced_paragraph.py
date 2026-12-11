@@ -34,8 +34,8 @@ class EnhancedParagraph(Paragraph):
         self.bulletText = bullet_text
         self.debug = 0
 
-    def calc_text_height(self, avail_width):
-        # work out widths array for breaking
+    def break_lines(self, avail_width):
+        """The text broken into lines at this width, as wrap() breaks it."""
         style = self.style
         left_indent = style.leftIndent
         first_line_width = avail_width - (left_indent + style.firstLineIndent) - style.rightIndent
@@ -43,9 +43,16 @@ class EnhancedParagraph(Paragraph):
         _wrapWidths = [first_line_width, later_widths]
         if style.wordWrap == 'CJK':
             # use Asian text wrap algorithm to break characters
-            bl_para = self.breakLinesCJK(_wrapWidths)
-        else:
-            bl_para = self.breakLines(_wrapWidths)
+            return self.breakLinesCJK(_wrapWidths)
+        return self.breakLines(_wrapWidths)
+
+    def count_lines(self, avail_width):
+        """How many lines the text wraps to at this width."""
+        return len(self.break_lines(avail_width).lines)
+
+    def calc_text_height(self, avail_width):
+        style = self.style
+        bl_para = self.break_lines(avail_width)
         auto_leading = getattr(self, 'autoLeading', getattr(style, 'autoLeading', ''))
         leading = style.leading
         if bl_para.kind == 1:

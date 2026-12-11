@@ -110,6 +110,8 @@ class EnhancedTable(Table):
         # how many rows it starts with that are not data: repeated rows, header and kept header
         self._kept_header_inserted = False
         self._leading_rows = 0
+        # Set by sections.scale_text: a row may have outgrown the page (_split_tall_row)
+        self.split_tall_rows = False
         self.check_break = check_break
         no_split_cmds = self._calc_nosplit_positions(_calc_row_splits)
 
@@ -332,8 +334,11 @@ class EnhancedTable(Table):
         anything else that can't split stay in the first. Returns True when the row was split, with the table's
         rows, styles and commands updated to match, so the table can then be split between the two.
 
-        Only where moving the table on cannot help, and only for the first row that does not fit.
+        Only for a table whose text a section has resized (``split_tall_rows``): its long cells were cut to fit a page
+        as they were read, at the template's size. Only where moving the table on cannot help, and only for the first row that does not fit.
         """
+        if not self.split_tall_rows:
+            return False
         if not (getattr(self, '_postponed', False) or self._moving_on_cannot_help(availHeight, doInRowSplit)):
             return False
         used = 0
@@ -424,7 +429,9 @@ class EnhancedTable(Table):
         self.keep_with_next = after(self.keep_with_next, self.keep_with_next[row])
         self.keep_with_next[row] = KEEP_TYPE_NA
         if self.keep_header_rows:
-            self.keep_header_rows = after(self.keep_header_rows, self.keep_header_rows[row])
+            # It can stop short of the last rows, and the split counts back from its end to find the kept header
+            kept = list(self.keep_header_rows)
+            self.keep_header_rows = after(kept + [None] * (count - len(kept)), None)
         for name in ('_linecmds', '_bkgrndcmds', '_spanCmds', '_nosplitCmds'):
             setattr(self, name, [new for command in getattr(self, name) for new in moved(command)])
         self._nrows = count + 1
@@ -852,6 +859,7 @@ class EnhancedTable(Table):
         if header_rows:
             r1._add_offset_commands(repeat_rows, header_row_styles)
 
+        r0.split_tall_rows = r1.split_tall_rows = self.split_tall_rows
         r0.hAlign = r1.hAlign = self.hAlign
         r0.vAlign = r1.vAlign = self.vAlign
         self.onSplit(r0)

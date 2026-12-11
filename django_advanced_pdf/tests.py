@@ -11,14 +11,17 @@ from pathlib import Path
 import fitz
 from lxml import etree
 from reportlab.lib import colors
+from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import (BaseDocTemplate, Frame, PageBreak, PageTemplate, SimpleDocTemplate, TableStyle, Table,
                                 Image as RLImage)
+from reportlab.platypus import Paragraph
 from reportlab.platypus.doctemplate import LayoutError
 
 from django_advanced_pdf.engine.enhanced_table.enhanced_tables import (EnhancedTable, KEEP_TYPE_END, KEEP_TYPE_NA,
                                                                      KEEP_TYPE_START)
 from django_advanced_pdf.engine.report_xml import ReportXML
+from django_advanced_pdf.engine.sections import scale_text
 from django_advanced_pdf.engine.utils import ColumnWidthPercentage
 from django_advanced_pdf.pagers.base import BasePager
 from PIL import ImageChops, Image
@@ -1100,6 +1103,684 @@ class ContinuationPageUsedTests(unittest.TestCase):
         self.assertAlmostEqual(40, first_line_top[1] - first_line_top[0], delta=0.5)
 
 
+class OverflowPieceTallerThanAPageTests(unittest.TestCase):
+    """
+    overflow_gt_height cuts a tall cell into rows at its <br/>s, so that a page can break between them. A piece
+    between two <br/>s that leaves a row no page can hold meant the table could not be laid out at all; it is cut
+    into its lines as well. A4 portrait with 10mm borders and none on the right: the frame is 277mm tall, the table
+    200mm wide, and the text cell 140mm, less its padding.
+    """
+
+    FRAME = 277 * mm
+
+    # The cell's first row is 137mm wide inside its padding, the rows after 134mm.
+    STYLE = """
+        <style>
+            first {left_padding:1;right_padding:2;}
+            later {left_padding:3;right_padding:3;top_padding:0;bottom_padding:0;}
+        </style>"""
+
+    @classmethod
+    def document(cls, piece, before_rows='', first_top=10, continuation_top=10, pagers='', table_attributes='',
+                 table_head='', row_attributes='', style=None, bottom_class='later', cell_attributes=''):
+        return f"""
+        <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
+                  border_top_first="{first_top}" border_bottom_first="10" border_left_first="10"
+                  border_top_continuation="{continuation_top}" border_bottom_continuation="10"
+                  border_left_continuation="10">
+            {cls.STYLE if style is None else style}
+            {pagers}
+            <table {table_attributes}>
+                {table_head}
+                {before_rows}
+                <tr {row_attributes}><td width="30%">Item</td>
+                    <td width="70%" overflow_gt_height="20" overflow_top_class="first" overflow_middle_class="later"
+                        overflow_bottom_class="{bottom_class}" user_html="true" {cell_attributes}
+                        ><![CDATA[Heading<br/>{piece}]]></td></tr>
+            </table>
+        </document>"""
+
+    @classmethod
+    def build(cls, piece, cut=True, xml=None, **kwargs):
+        """The document built, as main built it where cut is False: no piece is ever cut into its lines."""
+        xml = cls.document(piece, **kwargs) if xml is None else xml
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(no_runaway_build(30))
+            if not cut:
+                stack.enter_context(unittest.mock.patch.object(ReportXML, 'get_frame_heights', return_value=None))
+            result = ReportXML(test_mode=True).load_xml_and_make_pdf(xml=xml)
+        return fitz.open('pdf', result.getvalue())
+
+    def assert_cannot_be_laid_out_uncut(self, piece, **kwargs):
+        with self.assertRaises(LayoutError):
+            self.build(piece, cut=False, **kwargs)
+
+    @staticmethod
+    def cell_lines(document):
+        """Each page's lines in the text cell, with their spans' fonts, but for the heading and the page number
+        in the pager's footer."""
+        pages = []
+        for page in document:
+            lines = []
+            for block in page.get_text('dict')['blocks']:
+                for line in block.get('lines', []):
+                    text = ''.join(span['text'] for span in line['spans']).strip()
+                    if line['bbox'][0] > 70 * mm and text != 'Heading' and not re.fullmatch(r'Page \d+ of \d+', text):
+                        lines.append((text, {span['font'] for span in line['spans'] if span['text'].strip()}))
+            pages.append(lines)
+        return pages
+
+    def assert_same(self, expected, got, at=()):
+        """
+        assertEqual for long lists of lines, words or pages, failing at the first difference with where it is.
+        unittest diffs the whole of two unequal lists before it cuts the diff to maxDiff, which for these can take
+        minutes, outside the build's alarm.
+        """
+        if expected == got:
+            return
+        if isinstance(expected, list) and isinstance(got, list):
+            for index, (first, second) in enumerate(zip(expected, got)):
+                if first != second:
+                    return self.assert_same(first, second, at + (index,))
+            self.fail(f'at {list(at)}: {len(expected)} items != {len(got)}')
+        self.fail(f'at {list(at)}: {expected!r} != {got!r}')
+
+    @staticmethod
+    def layout(document):
+        """Each page's words, with where each is, to a tenth of a point."""
+        return [[(round(word[0], 1), round(word[1], 1), word[4]) for word in page.get_text('words')]
+                for page in document]
+
+    @staticmethod
+    def words(document, pattern=r'word\d+'):
+        """Each page's words of the piece."""
+        return [re.findall(pattern, page.get_text()) for page in document]
+
+    @staticmethod
+    def paragraph(piece, font_size=None):
+        """The piece as a cell's paragraph, in a font_size set as a style's font_size sets it."""
+        from django_advanced_pdf.engine.enhanced_paragraph.enhanced_paragraph import EnhancedParagraph
+        from django_advanced_pdf.engine.enhanced_paragraph.style import EnhancedParagraphStyle
+
+        style = EnhancedParagraphStyle('p')
+        if font_size is not None:
+            style.fontSize, style.leading = font_size, font_size * 1.3
+        return EnhancedParagraph(f'<td>{piece}</td>'.encode(), style)
+
+    @classmethod
+    def wrapped(cls, piece, width, font_size=None):
+        """The piece's lines as ReportLab wraps it whole at this width."""
+        lines = cls.paragraph(piece, font_size).break_lines(width).lines
+        if lines and isinstance(lines[0], tuple):
+            return [' '.join(words).strip() for _, words in lines]
+        return [''.join(word.text for word in line.words).strip() for line in lines]
+
+    def assert_under_a_frame(self, piece, frame=FRAME):
+        """
+        The piece at the column's full width, with no padding, is under the frame: the measure this cut once
+        used, which left such a piece whole.
+        """
+        self.assertLess(self.paragraph(piece).calc_text_height(140 * mm), frame)
+
+    @staticmethod
+    def piece(count, word='word'):
+        return ' '.join(f'{word}{number}' for number in range(count))
+
+    def test_without_the_cut_the_piece_cannot_be_laid_out(self):
+        """The case itself: left whole, the piece makes a row no page can hold."""
+        self.assert_cannot_be_laid_out_uncut(self.piece(1500))
+
+    def test_a_piece_taller_than_any_page_prints_across_pages_in_its_own_lines(self):
+        """
+        Every line as ReportLab wraps the whole piece in the narrowest of the cell's rows, so no line is wrapped
+        again where it lands. Measured at the first row's width or the column's, the lines would be too long.
+        """
+        piece = ' '.join(f'w{number}' + 'x' * (number % 7) for number in range(1500))
+        pages = self.cell_lines(self.build(piece))
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(pages))
+        printed = [text for page in pages for text, _ in page]
+        self.assert_same(self.wrapped(piece, 134 * mm), printed)
+        self.assertNotEqual(self.wrapped(piece, 137 * mm), printed)
+
+    def test_a_piece_of_about_a_page_prints_across_pages(self):
+        """
+        Under the frame at the column's full width, but over it at the cell's width with its padding: no page
+        holds its row whole.
+        """
+        piece = self.piece(590)
+        self.assert_under_a_frame(piece)
+        self.assert_cannot_be_laid_out_uncut(piece)
+        pages = self.words(self.build(piece))
+        self.assert_same(piece.split(), [word for page in pages for word in page])
+        self.assertTrue(all(pages))
+
+    def test_the_pager_blocks_take_their_room_from_every_page(self):
+        """A 50mm pager block leaves 227mm: a piece of about 250mm prints across pages."""
+        piece = self.piece(560)
+        pagers = ('<pagers><pager pos_y="0" pos_y_ref="top">'
+                  '<table><tr row_height="50"><td>Pager</td></tr></table></pager></pagers>')
+        self.assert_under_a_frame(piece)
+        self.assert_cannot_be_laid_out_uncut(piece, pagers=pagers)
+        pages = self.words(self.build(piece, pagers=pagers))
+        self.assert_same(piece.split(), [word for page in pages for word in page])
+
+    def test_the_rows_padding_narrows_its_lines(self):
+        """
+        The first row 10mm in from each side: 120mm wide, where the piece is taller than the frame. A short piece
+        after it makes the cell more than one row, and so the first row has its class, cut or not.
+        """
+        style = """
+            <style>
+                first {left_padding:10;right_padding:10;}
+                later {left_padding:3;right_padding:3;top_padding:0;bottom_padding:0;}
+            </style>"""
+        piece = self.piece(520)
+        self.assertLess(self.paragraph(piece).calc_text_height(140 * mm) + 6, self.FRAME)
+        self.assert_cannot_be_laid_out_uncut(f'{piece}<br/>tail', style=style)
+        pages = self.words(self.build(f'{piece}<br/>tail', style=style))
+        self.assert_same(piece.split(), [word for page in pages for word in page])
+
+    def test_the_rows_padding_above_and_below_takes_room(self):
+        """
+        The first row 20mm in from the top and the bottom: the piece fits the frame, but not with them. A short
+        piece after it makes the cell more than one row, and so the first row has its class, cut or not.
+        """
+        style = """
+            <style>
+                first {top_padding:20;bottom_padding:20;}
+                later {left_padding:3;right_padding:3;top_padding:0;bottom_padding:0;}
+            </style>"""
+        piece = self.piece(500)
+        self.assertLess(self.paragraph(piece).calc_text_height(134 * mm) + 12, self.FRAME)
+        self.assert_cannot_be_laid_out_uncut(f'{piece}<br/>tail', style=style)
+        pages = self.words(self.build(f'{piece}<br/>tail', style=style))
+        self.assert_same(piece.split(), [word for page in pages for word in page])
+
+    def test_a_later_page_has_the_repeated_header_less(self):
+        """
+        After a 100mm row the piece, about 245mm, does not fit what is left of the first page, and the next
+        has the 40mm header at its top.
+        """
+        piece = self.piece(540)
+        kwargs = {'table_head': '<header><tr row_height="40"><td>Header</td><td>h</td></tr></header>',
+                  'before_rows': '<tr row_height="100"><td>r1</td><td>x</td></tr>'}
+        self.assert_under_a_frame(piece)
+        self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
+        pages = self.words(self.build(piece, **kwargs))
+        self.assert_same(piece.split(), [word for page in pages for word in page])
+
+    def test_the_rows_before_take_at_least_what_their_text_needs(self):
+        """
+        After a row of 12 lines of text, with no set height, the piece, about 245mm, does not fit what is left of
+        the first page, and the next has the 40mm header at its top.
+        """
+        piece = self.piece(540)
+        lines = '<br/>'.join(f'line{number}' for number in range(12))
+        kwargs = {'table_head': '<header><tr row_height="40"><td>Header</td><td>h</td></tr></header>',
+                  'before_rows': f'<tr><td user_html="true"><![CDATA[{lines}]]></td><td>x</td></tr>'}
+        self.assert_under_a_frame(piece)
+        self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
+        pages = self.words(self.build(piece, **kwargs))
+        self.assert_same(piece.split(), [word for page in pages for word in page])
+
+    def test_the_rows_before_take_their_padding(self):
+        """As above, after a row of one line padded by 20mm above and below."""
+        piece = self.piece(540)
+        kwargs = {'table_head': '<header><tr row_height="40"><td>Header</td><td>h</td></tr></header>',
+                  'before_rows': '<tr style="top_padding:20;bottom_padding:20;"><td>r1</td><td>x</td></tr>'}
+        self.assert_under_a_frame(piece)
+        self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
+        pages = self.words(self.build(piece, **kwargs))
+        self.assert_same(piece.split(), [word for page in pages for word in page])
+
+    def test_the_rows_before_take_their_text_at_their_columns_width(self):
+        """
+        After a row whose 60mm first column holds 100 words, about 110mm tall there and a third of that across the
+        table, the piece, about 230mm, does not fit what is left of the first page, and the next has the 60mm header
+        at its top.
+        """
+        piece = self.piece(480)
+        words = ' '.join(f'note{number}' for number in range(100))
+        kwargs = {'table_head': '<header><tr row_height="60"><td>Header</td><td>h</td></tr></header>',
+                  'before_rows': f'<tr><td user_html="true"><![CDATA[{words}]]></td><td>x</td></tr>'}
+        self.assert_under_a_frame(piece)
+        self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
+        pages = self.words(self.build(piece, **kwargs))
+        self.assert_same(piece.split(), [word for page in pages for word in page])
+
+    def test_a_cell_spread_over_rows_is_not_counted_in_its_first(self):
+        """
+        A first column cell of 30 lines spans the row before the piece's and the piece's own: it takes its height
+        from both rows, and the piece, about 230mm, fits the first page beside it, whole, though not a later page
+        under the 60mm header.
+        """
+        piece = self.piece(500)
+        lines = '<br/>'.join(f'line{number}' for number in range(30))
+        xml = f"""
+        <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
+                  border_top_first="10" border_bottom_first="10" border_left_first="10"
+                  border_top_continuation="10" border_bottom_continuation="10" border_left_continuation="10">
+            {self.STYLE}
+            <table>
+                <header><tr row_height="60"><td>Header</td><td>h</td></tr></header>
+                <tr><td width="30%" rowspan="2" user_html="true"><![CDATA[{lines}]]></td><td width="70%">x</td></tr>
+                <tr><td width="70%" overflow_gt_height="20" overflow_top_class="first" overflow_middle_class="later"
+                        overflow_bottom_class="later" user_html="true"><![CDATA[Heading<br/>{piece}]]></td></tr>
+            </table>
+        </document>"""
+        self.assertNotEqual(self.wrapped(piece, 134 * mm), self.wrapped(piece, 137 * mm))
+        document = self.build(None, xml=xml)
+        self.assert_same(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
+        self.assert_same([piece.split()], self.words(document))
+
+    def test_the_rows_before_take_their_plain_text_lines(self):
+        """
+        As above, after a row of 30 lines of plain text, which ReportLab gives a line of its leading each.
+        """
+        piece = self.piece(540)
+        text = '\n'.join(f'text{number}' for number in range(30))
+        kwargs = {'table_head': '<header><tr row_height="40"><td>Header</td><td>h</td></tr></header>',
+                  'before_rows': f'<tr><td>{text}</td><td>x</td></tr>'}
+        self.assert_under_a_frame(piece)
+        self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
+        pages = self.words(self.build(piece, **kwargs))
+        self.assert_same(piece.split(), [word for page in pages for word in page])
+
+    def test_the_rows_an_overflow_cell_made_before_give_their_empty_cells_a_leading_of_one(self):
+        """
+        Before the piece, a cell of 40 lines cut into 39 rows, beside the empty cells ReportLab gives a leading of
+        1 in rows an overflow cell made: 480pt in all. The piece, about 100mm, fits what is left of the first
+        page, though not a later page under the 212mm header, which only later pages repeat. It is left whole.
+        """
+        piece = self.piece(180)
+        lines = '<br/>'.join(f'line{number}' for number in range(40))
+        kwargs = {'table_head': '<header output="0"><tr row_height="212"><td>Header</td><td>h</td></tr></header>',
+                  'before_rows': f'<tr><td>Before</td><td overflow_gt_height="10" user_html="true" '
+                                 f'style="top_padding:0;bottom_padding:0;"><![CDATA[{lines}]]></td></tr>'}
+        document = self.assert_left_whole(piece, **kwargs)
+        self.assert_same([piece.split()], [page for page in self.words(document) if page])
+
+    def test_a_later_page_is_the_continuation_pages_height(self):
+        """
+        Continuation pages 70mm shorter, 207mm: after a 200mm row the piece, about 230mm, does not fit what is
+        left of the first page, and never fits a later one, though it would fit a first page.
+        """
+        piece = self.piece(500)
+        kwargs = {'continuation_top': 80, 'before_rows': '<tr row_height="200"><td>r1</td><td>x</td></tr>'}
+        self.assert_under_a_frame(piece)
+        self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
+        pages = self.words(self.build(piece, **kwargs))
+        self.assert_same(piece.split(), [word for page in pages for word in page])
+
+    def assert_left_whole(self, piece, **kwargs):
+        """The piece is laid out word for word where main lays it out, and a cut would have shown."""
+        self.assertNotEqual(self.wrapped(piece, 134 * mm), self.wrapped(piece, 137 * mm))
+        document = self.build(piece, **kwargs)
+        self.assert_same(self.layout(self.build(piece, cut=False, **kwargs)), self.layout(document))
+        return document
+
+    def test_a_piece_that_fits_a_page_is_left_whole(self):
+        """
+        After a 200mm row the piece, about 150mm, does not fit what is left of the page but fits the next. It
+        moves on whole, as it always did: only a piece no page can hold is cut.
+        """
+        piece = self.piece(400)
+        pages = self.words(self.assert_left_whole(piece, before_rows='<tr row_height="200"><td>r1</td><td>x</td></tr>'))
+        self.assert_same([[], piece.split()], pages)
+
+    def test_a_piece_that_fits_only_the_taller_first_page_is_left_whole(self):
+        """Continuation pages 70mm shorter: the table's first row, about 230mm, fits the first page."""
+        piece = self.piece(500)
+        pages = self.words(self.assert_left_whole(piece, continuation_top=80))
+        self.assert_same([piece.split()], pages)
+
+    def test_a_piece_that_fits_only_the_taller_continuation_page_moves_on_whole(self):
+        """The first page 70mm shorter: the table's first row, about 230mm, moves on whole to the second page."""
+        piece = self.piece(500)
+        pages = self.words(self.assert_left_whole(piece, first_top=80))
+        self.assert_same([[], piece.split()], pages)
+
+    def test_only_the_piece_taller_than_a_page_is_cut(self):
+        """
+        The cell's piece after the long one, about 150mm, does not fit what the long one leaves of its last page.
+        It moves on whole to the next page, as a row of its own.
+        """
+        long, after = self.piece(1000, 'long'), self.piece(400, 'after')
+        document = self.build(f'{long}<br/>{after}')
+        long_pages = self.words(document, r'long\d+')
+        after_pages = self.words(document, r'after\d+')
+        self.assert_same(long.split(), [word for page in long_pages for word in page])
+        last_long_page = max(number for number, page in enumerate(long_pages) if page)
+        self.assert_same(after.split(), after_pages[last_long_page + 1])
+        # The long piece left room on its last page for some of the lines of the one after.
+        last_long_line = max(word[3] for word in document[last_long_page].get_text('words')
+                             if word[4].startswith('long'))
+        self.assertLess(last_long_line, (297 - 10) * mm - 10 * 12)
+
+    def test_a_first_row_that_fits_a_page_is_left_whole_beside_a_cut(self):
+        """
+        The cell's first row, the heading and a piece of about 150mm, fits a page: only the long piece after it is
+        cut. The first piece prints as ReportLab wraps it in the first row, whole.
+        """
+        first, long = self.piece(400, 'first'), self.piece(1000, 'long')
+        self.assertNotEqual(self.wrapped(first, 134 * mm), self.wrapped(first, 137 * mm))
+        lines = [text for page in self.cell_lines(self.build(f'{first}<br/>{long}')) for text, _ in page]
+        self.assert_same(self.wrapped(first, 137 * mm), [text for text in lines if text.startswith('first')])
+        self.assert_same(long.split(), ' '.join(text for text in lines if text.startswith('long')).split())
+
+    def test_a_word_wider_than_a_line_starts_on_the_line_it_follows(self):
+        """
+        ReportLab starts a word wider than a line after the short words before it, and splits it: so is a piece
+        cut. Short words alone fill none of these lines.
+        """
+        piece = ' '.join(f'a{number} b{number} ' + 'z' * 150 for number in range(150))
+        wrapped = self.wrapped(piece, 134 * mm)
+        self.assertTrue(any(re.match(r'a\d+ b\d+ z', line) for line in wrapped))
+        pages = self.cell_lines(self.build(piece))
+        self.assertGreater(len(pages), 1)
+        self.assert_same(wrapped, [text for page in pages for text, _ in page])
+
+    def test_markup_open_at_a_cut_carries_on_into_the_next_line(self):
+        """A bold run across the page break is bold on both pages, and what follows it is not."""
+        bold = self.piece(1500, 'bold')
+        plain = self.piece(40, 'plain')
+        pages = self.cell_lines(self.build(f'<b>{bold}</b> {plain}'))
+        self.assertGreater(len(pages), 1)
+        lines = [line for page in pages for line in page]
+        bold_lines = [fonts for text, fonts in lines if 'plain' not in text]
+        plain_lines = [fonts for text, fonts in lines if 'bold' not in text]
+        self.assertTrue(all(fonts == {'Helvetica-Bold'} for fonts in bold_lines))
+        self.assertTrue(plain_lines)
+        self.assertTrue(all(fonts == {'Helvetica'} for fonts in plain_lines))
+        self.assert_same(bold.split() + plain.split(), ' '.join(text for text, _ in lines).split())
+
+    def test_a_word_wider_than_a_line_is_cut_within_the_word(self):
+        """Text with no spaces, as a list joined by commas, is cut where ReportLab splits the word."""
+        piece = ','.join(f'{number}mm' for number in range(2500))
+        pages = self.cell_lines(self.build(piece))
+        self.assertGreater(len(pages), 1)
+        printed = [text for page in pages for text, _ in page]
+        self.assert_same(piece, ''.join(printed))
+        self.assert_same(self.wrapped(piece, 134 * mm), printed)
+
+    @classmethod
+    def two_cell_document(cls, second, first_lines=12):
+        """A row with a cell of so many lines beside the cell under test, both cut into overflow rows."""
+        first = '<br/>'.join(f'first{number}' for number in range(first_lines))
+        return f"""
+        <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
+                  border_top_first="10" border_bottom_first="10" border_left_first="10"
+                  border_top_continuation="10" border_bottom_continuation="10" border_left_continuation="10">
+            <table>
+                <tr><td width="30%" overflow_gt_height="10" user_html="true"><![CDATA[{first}]]></td>
+                    <td width="70%" overflow_gt_height="10" user_html="true"><![CDATA[{second}]]></td></tr>
+            </table>
+        </document>"""
+
+    def test_a_second_overflow_cell_keeps_rows_past_the_first_cells(self):
+        """Every line of both cells prints, though the second has more rows than the first."""
+        second = '<br/>'.join(f'word{number}' for number in range(60))
+        document = self.build(None, xml=self.two_cell_document(second))
+        self.assert_same([f'first{number}' for number in range(12)],
+                         [word for page in self.words(document, r'first\d+') for word in page])
+        self.assert_same(second.split('<br/>'), [word for page in self.words(document) for word in page])
+
+    def test_a_first_overflow_cell_keeps_rows_past_the_seconds(self):
+        """Every line of both cells prints, though the first has more rows than the second."""
+        document = self.build(None, xml=self.two_cell_document('<br/>'.join(f'word{number}' for number in range(4)),
+                                                               first_lines=60))
+        self.assert_same([f'first{number}' for number in range(60)],
+                         [word for page in self.words(document, r'first\d+') for word in page])
+        self.assert_same([f'word{number}' for number in range(4)],
+                         [word for page in self.words(document) for word in page])
+
+    def test_a_second_overflow_cell_keeps_its_piece_taller_than_a_page(self):
+        """Every word of a piece taller than a page in the second cell prints, cut into its lines."""
+        second = self.piece(600)
+        document = self.build(None, xml=self.two_cell_document(second))
+        self.assert_same(second.split(), [word for page in self.words(document) for word in page])
+
+    LATER_FONT = '<style> first {left_padding:1;right_padding:2;} later {%s} </style>'
+
+    def test_a_later_piece_in_a_smaller_font_is_left_whole(self):
+        """
+        The rows after the first are in a 5pt font: the piece after the first row's, which would make a row
+        taller than a page in the first row's 10pt, makes one of about 120mm in its own. It is left whole.
+        """
+        long = self.piece(900)
+        self.assertGreater(self.paragraph(long).calc_text_height(140 * mm), self.FRAME)
+        style = self.LATER_FONT % 'font_size:5;'
+        piece = f'{self.piece(60, "first")}<br/>{long}'
+        document = self.build(piece, style=style)
+        self.assert_same(self.layout(self.build(piece, cut=False, style=style)), self.layout(document))
+        self.assert_same(long.split(), [word for page in self.words(document) for word in page])
+
+    def test_a_later_piece_in_a_larger_font_is_cut(self):
+        """
+        The rows after the first are in a 12pt font: the piece after the first row's, about 200mm in the first
+        row's 10pt, makes a row taller than a page in its own. It is cut into its lines as they wrap in 12pt.
+        """
+        long = self.piece(420)
+        self.assert_under_a_frame(long)
+        style = self.LATER_FONT % 'left_padding:3;right_padding:3;font_size:12;'
+        piece = f'{self.piece(60, "first")}<br/>{long}'
+        with self.assertRaises(LayoutError):
+            self.build(piece, cut=False, style=style)
+        lines = [text for page in self.cell_lines(self.build(piece, style=style)) for text, _ in page
+                 if text.startswith('word')]
+        self.assert_same(self.wrapped(long, 134 * mm, font_size=12), lines)
+
+    def test_a_last_piece_in_a_smaller_bottom_class_is_left_whole(self):
+        """
+        The last row is in the cell's overflow_bottom class, a 5pt font, and the rows between in its
+        overflow_middle one, the first row's 10pt: the last piece makes a row of about 120mm in its own. It is
+        left whole.
+        """
+        long = self.piece(900)
+        self.assertGreater(self.paragraph(long).calc_text_height(140 * mm), self.FRAME)
+        style = ('<style> first {left_padding:1;right_padding:2;} later {left_padding:3;right_padding:3;} '
+                 'small {left_padding:3;right_padding:3;font_size:5;} </style>')
+        piece = f'{self.piece(60, "first")}<br/>{long}'
+        document = self.build(piece, style=style, bottom_class='small')
+        self.assert_same(self.layout(self.build(piece, cut=False, style=style, bottom_class='small')),
+                         self.layout(document))
+        self.assert_same(long.split(), [word for page in self.words(document) for word in page])
+
+    def test_a_later_piece_in_the_cells_own_smaller_font_is_left_whole(self):
+        """
+        A cell with no overflow classes, in a 5pt font of its own style: its rows after the first are in it too,
+        and the piece after the first row's makes a row of about 120mm in it. It is left whole.
+        """
+        long = self.piece(900)
+        self.assertGreater(self.paragraph(long).calc_text_height(140 * mm), self.FRAME)
+        piece = f'{self.piece(200, "first")}<br/>{long}'
+        xml = f"""
+        <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
+                  border_top_first="10" border_bottom_first="10" border_left_first="10"
+                  border_top_continuation="10" border_bottom_continuation="10" border_left_continuation="10">
+            <table>
+                <tr><td width="30%">Item</td>
+                    <td width="70%" overflow_gt_height="20" style="font_size:5;" user_html="true"
+                        ><![CDATA[Heading<br/>{piece}]]></td></tr>
+            </table>
+        </document>"""
+        document = self.build(None, xml=xml)
+        self.assertGreater(len(self.words(document, r'first\d+')[0]), 0)
+        self.assert_same(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
+        self.assert_same(long.split(), [word for page in self.words(document) for word in page])
+
+    @classmethod
+    def first_row_document(cls, rows):
+        """A table of these rows alone: no widths but those its cells set, in the first row it has."""
+        return f"""
+        <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
+                  border_top_first="10" border_bottom_first="10" border_left_first="10"
+                  border_top_continuation="10" border_bottom_continuation="10" border_left_continuation="10">
+            {cls.STYLE}
+            <table>{rows}</table>
+        </document>"""
+
+    @staticmethod
+    def overflow_td(piece, attributes=''):
+        return (f'<td {attributes} overflow_gt_height="20" overflow_top_class="first" overflow_middle_class="later" '
+                f'overflow_bottom_class="later" user_html="true"><![CDATA[Heading<br/>{piece}]]></td>')
+
+    def test_a_cell_in_the_tables_first_row_is_cut_at_its_rows_widths(self):
+        """
+        In a table's first row the widths are set by its cells, and a cell's is not there while the cell is read:
+        the cell, 70% of the table, is cut where its lines wrap at that width, not at the table's. It is 70% by
+        its own width, or by the 30% of the cell after it; after a cell spread over two columns, or one spread down
+        from the row above; and before a cell that is hidden, or whose column is, which takes no column.
+        """
+        piece = ' '.join(f'w{number}' + 'x' * (number % 7) for number in range(1500))
+        wide = self.overflow_td(piece, 'width="70%"')
+        plain = self.overflow_td(piece)
+        rows = {
+            'its own width': f'<tr>{wide}<td>Item</td></tr>',
+            'the width of the cell after it': f'<tr>{plain}<td width="30%">Item</td></tr>',
+            'a cell spread over two columns before it': (
+                f'<tr><td colspan="2" width="10%">A</td>{wide}<td width="10%">Item</td></tr>'),
+            'a cell spread down from the row above': (
+                f'<tr><td rowspan="2">R</td><td>x</td><td>y</td></tr><tr>{wide}<td width="20%">Item</td></tr>'),
+            'a hidden cell after it': f'<tr>{plain}<td hidden="true" width="50%">H</td><td width="30%">Item</td></tr>',
+            'a hidden column after it': (
+                f'<tr>{plain}<td show_column="false" width="50%">H</td><td width="30%">Item</td></tr>'),
+        }
+        for name, row in rows.items():
+            with self.subTest(name):
+                xml = self.first_row_document(row)
+                with self.assertRaises(LayoutError):
+                    self.build(None, cut=False, xml=xml)
+                document = self.build(None, xml=xml)
+                lines = [''.join(span['text'] for span in line['spans']).strip()
+                         for page in document for block in page.get_text('dict')['blocks']
+                         for line in block.get('lines', [])]
+                self.assert_same(self.wrapped(piece, 134 * mm), [line for line in lines if line.startswith('w')])
+
+    def test_a_cell_first_in_the_tables_first_row_whose_pieces_all_fit_lays_out_as_main_does(self):
+        """
+        Which pieces are in the first row is found at the width main finds it at, whatever the row's cells set.
+        For a cell first in a table's first row, that is the table's width, the only width known when it is read:
+        the first row takes pieces until the one that takes it past overflow_gt_height, measured at that width.
+        Pieces of 15 words end the first row at another piece at the cell's own width. The first row's pieces
+        start at its overflow_top class's 1mm padding, and the later rows' at their 3mm.
+        """
+        pieces = [self.piece(15, f'p{number}w') for number in range(8)]
+
+        def in_first_row(width):
+            for count in range(1, len(pieces) + 1):
+                if self.paragraph('<br/>'.join(['Heading'] + pieces[:count])).calc_text_height(width) > 20 * mm:
+                    return count
+            return len(pieces)
+
+        expected = in_first_row(200 * mm)
+        self.assertNotEqual(expected, in_first_row(140 * mm))
+        piece = '<br/>'.join(pieces)
+        wide = self.overflow_td(piece, 'width="70%"')
+        plain = self.overflow_td(piece)
+        for row in (f'<tr>{wide}<td>Item</td></tr>', f'<tr>{plain}<td width="30%">Item</td></tr>'):
+            with self.subTest(row=row[:60]):
+                xml = self.first_row_document(row)
+                document = self.build(None, xml=xml)
+                self.assert_same(self.layout(self.build(None, cut=False, xml=xml)), self.layout(document))
+                self.assert_same(piece.replace('<br/>', ' ').split(),
+                                 [word for page in self.words(document, r'p\d+w\d+') for word in page])
+                starts = {word[4]: word[0] for page in document for word in page.get_text('words')}
+                first_row = [round(starts[f'p{number}w0'] / mm - 10) == 1 for number in range(len(pieces))]
+                self.assert_same([True] * expected + [False] * (len(pieces) - expected), first_row)
+
+    def test_a_row_height_in_a_later_rows_style_leaves_the_first_row_as_main_prints_it(self):
+        """
+        process_over_flow_xml adds a cell's overflow_middle and overflow_bottom styles to its row's, so a
+        row_height in either is the first row's height as well, which process_tr reads once all the cells are
+        read. The first row's piece, which no page holds, prints at that height as main prints it.
+        """
+        piece = f'{self.piece(1500)}<br/>middle<br/>tail'
+        self.assert_cannot_be_laid_out_uncut(piece)
+        for name in ('overflow_middle_style', 'overflow_bottom_style'):
+            with self.subTest(name):
+                kwargs = {'cell_attributes': f'{name}="row_height:20;"'}
+                self.assert_same(self.layout(self.build(piece, cut=False, **kwargs)),
+                                 self.layout(self.build(piece, **kwargs)))
+
+    def test_a_row_height_in_a_length_split_cells_top_style_leaves_the_first_row_as_main_prints_it(self):
+        """
+        overflow_cell adds an overflow_gt_length cell's overflow_top style to its row's, so a row_height in it is
+        the row's height, read once all the cells are read: from a cell after the one whose piece no page holds,
+        it leaves that piece printing at that height as main prints it.
+        """
+        wide = self.overflow_td(self.piece(1500), 'width="70%"')
+        length_split = '<td width="30%" overflow_gt_length="5" {}>one<br/>two<br/>three</td>'
+        unset = length_split.format('')
+        with self.assertRaises(LayoutError):
+            self.build(None, cut=False, xml=self.first_row_document(f'<tr>{wide}{unset}</tr>'))
+        top_set = length_split.format('overflow_top_style="row_height:20;"')
+        xml = self.first_row_document(f'<tr>{wide}{top_set}</tr>')
+        self.assert_same(self.layout(self.build(None, cut=False, xml=xml)), self.layout(self.build(None, xml=xml)))
+
+    def test_an_overflow_top_height_never_reaches_the_row(self):
+        """
+        An overflow_gt_height cell's overflow_top style is applied to its first row's cell, never to the row, so
+        a row_height in it sets no height: the piece taller than a page is cut, and prints.
+        """
+        piece = self.piece(1500)
+        kwargs = {'cell_attributes': 'overflow_top_style="row_height:20;"'}
+        self.assert_cannot_be_laid_out_uncut(piece, **kwargs)
+        self.assert_same(piece.split(), [word for page in self.words(self.build(piece, **kwargs)) for word in page])
+
+    def test_a_set_height_in_a_later_cells_style_leaves_the_first_row_whole(self):
+        """
+        A cell after the piece's sets its row's height, which the row takes once all its cells are read: the
+        piece, in the first row, is left whole.
+        """
+        piece = self.piece(1500)
+        xml = f"""
+        <document title="Overflow Test" page_size="A4" page_orientation="portrait" page_style="blank"
+                  border_top_first="10" border_bottom_first="10" border_left_first="10"
+                  border_top_continuation="10" border_bottom_continuation="10" border_left_continuation="10">
+            {self.STYLE}
+            <table>
+                <tr><td width="70%" overflow_gt_height="20" overflow_top_class="first" overflow_middle_class="later"
+                        overflow_bottom_class="later" user_html="true"><![CDATA[Heading<br/>{piece}]]></td>
+                    <td width="30%" style="row_height:100;">Item</td></tr>
+            </table>
+        </document>"""
+        self.assert_same(self.layout(self.build(None, cut=False, xml=xml)), self.layout(self.build(None, xml=xml)))
+
+    def test_a_later_piece_beside_a_first_row_of_a_set_height_is_cut(self):
+        """
+        The row's set height is the first row's: the rows after are each as tall as what they hold, so the
+        piece after the first row's, taller than a page, is cut into its lines.
+        """
+        long = self.piece(1500)
+        piece = f'{self.piece(60, "first")}<br/>{long}'
+        self.assert_cannot_be_laid_out_uncut(piece, row_attributes='row_height="20"')
+        document = self.build(piece, row_attributes='row_height="20"')
+        self.assert_same(long.split(), [word for page in self.words(document) for word in page])
+
+    def test_a_piece_taller_than_a_page_in_a_section_is_cut(self):
+        """A table in a <section> is laid out in the page flow, as one outside it is: the piece is cut."""
+        piece = self.piece(1500)
+        xml = self.document(piece).replace('<table >', '<section key="items"><table >').replace(
+            '</table>', '</table></section>')
+        self.assertIn('<section key="items">', xml)
+        with self.assertRaises(LayoutError):
+            self.build(None, cut=False, xml=xml)
+        pages = self.words(self.build(None, xml=xml))
+        self.assert_same(piece.split(), [word for page in pages for word in page])
+
+    def test_a_row_of_a_set_height_is_left_whole(self):
+        """A row's set height holds whatever it is given, so cutting could only change how it looks."""
+        piece = self.piece(1500)
+        self.assert_left_whole(piece, row_attributes='row_height="100"')
+
+    def test_a_table_at_a_set_position_is_left_whole(self):
+        """A table drawn where it is placed never breaks across pages, so cutting could only change how it looks."""
+        piece = self.piece(1500)
+        self.assert_left_whole(piece, table_attributes='pos_x="10" pos_y="10" pos_y_ref="top"')
+
+
 class SectionTests(unittest.TestCase):
     """<section>: named runs of elements a layout can break and space, with a report of where each landed."""
 
@@ -1279,12 +1960,12 @@ class SectionTests(unittest.TestCase):
         self.assertEqual(plain, same)
 
     def test_a_row_taller_than_a_page_carries_on_over_the_next(self):
-        # One row ReportLab can't split: it used to stop the whole print with a LayoutError.
+        # One row ReportLab can't split, in a section whose text is resized.
         text = ' '.join(f'word{n}' for n in range(900))
         body = ('<style>ruled { line_below:1; }</style><section key="t"><table><tr><td width="40%">before</td><td/></tr>'
                 f'<tr class="ruled"><td user_html="true"><![CDATA[{text}]]></td><td>right</td></tr>'
                 '<tr><td colspan="2">after</td></tr></table></section>')
-        for scale in (1, 1.4, 2):
+        for scale in (1.2, 1.4, 2):
             report, pdf = self.build_bytes(body, layout={'t': {'font_scale': scale}})
             with fitz.open('pdf', pdf) as document:
                 words = [word[4] for page in document for word in page.get_text('words')]
@@ -1312,11 +1993,25 @@ class SectionTests(unittest.TestCase):
             self.assertEqual([f'word{n}' for n in range(900)], [word for word in words if word.startswith('word')])
             self.assertIn('finish', words)
 
+    def test_a_tall_row_past_the_end_of_the_kept_headers_carries_on(self):
+        # keep_header_rows can be shorter than the table, as where a long cell's rows follow the ones it counts.
+        style = getSampleStyleSheet()['Normal']
+        text = ' '.join(f'word{n}' for n in range(1500))
+        table = EnhancedTable({'row_data': [['head'], ['row'], [Paragraph(text, style)]],
+                               'headers_index': [None] * 3, 'footers_index': [None] * 3},
+                              col_widths=[200], initial=True, keep_header_rows=['true'])
+        scale_text([table], 1.2)
+        output = io.BytesIO()
+        SimpleDocTemplate(output).build([table])
+        with fitz.open('pdf', output.getvalue()) as document:
+            words = [word[4] for page in document for word in page.get_text('words')]
+        self.assertEqual([f'word{n}' for n in range(1500)], [word for word in words if word.startswith('word')])
+
     def test_a_tall_row_with_a_column_span_keeps_its_span(self):
         text = ' '.join(f'word{n}' for n in range(2500))
         body = (f'<section key="t"><table><tr><td width="20%">a</td><td>b</td></tr>'
                 f'<tr><td colspan="2" user_html="true"><![CDATA[{text}]]></td></tr></table></section>')
-        _, pdf = self.build_bytes(body)
+        _, pdf = self.build_bytes(body, layout={'t': {'font_scale': 1.1}})
         with fitz.open('pdf', pdf) as document:
             words = [w for page in document for w in page.get_text('words') if w[4].startswith('word')]
             widths = [max(w[2] for w in page.get_text('words')) for page in list(document)[1:3]]  # it starts on page 2

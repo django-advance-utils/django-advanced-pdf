@@ -84,6 +84,7 @@ def _scale(thing, scale, seen):
     elif isinstance(thing, Paragraph):
         _scale_paragraph(thing, scale)
     elif isinstance(thing, Table):
+        thing.split_tall_rows = True
         for row in getattr(thing, '_cellStyles', None) or []:
             for cell_style in row:
                 if id(cell_style) not in seen:
