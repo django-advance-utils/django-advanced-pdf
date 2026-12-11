@@ -2,14 +2,18 @@
 
 A template wraps what it prints in ``<section key="totals" label="Totals">...</section>``. Printed with no
 layout, a section is exactly its children. A layout, keyed by section, can start a section on a new page,
-take away the page break the template gives it, or put space above it; and after the build the report says
-the page each section starts and ends on, and how far down the page it starts.
+take away the page break the template gives it, put space above it, or print it larger or smaller; and after
+the build the report says the page each section starts and ends on, and how far down the page it starts.
 """
 from reportlab.lib.units import mm
 from reportlab.platypus import ActionFlowable, PageBreak, Spacer
+from reportlab.platypus.flowables import Flowable
 
 # Space above a section is limited so a hand-edited layout can't push a section off every page.
 MAX_SPACE_ABOVE_MM = 100
+# How much larger or smaller a section may print.
+MIN_SCALE = 0.5
+MAX_SCALE = 2.0
 
 SECTION_KEY = '_section_key'
 SECTION_LEAD = '_section_lead'
@@ -20,8 +24,9 @@ def is_true(value):
 
 
 def section_choice(choice):
-    """A section's layout, checked: ``page_break`` True, False or None (the template's own), and
-    ``space_above`` in mm, 0 to MAX_SPACE_ABOVE_MM. Anything else is ignored, so a bad layout still prints."""
+    """A section's layout, checked: ``page_break`` True, False or None (the template's own), ``space_above`` in mm,
+    0 to MAX_SPACE_ABOVE_MM, and ``scale``, MIN_SCALE to MAX_SCALE (1 is as the template draws it). Anything else
+    is ignored, so a bad layout still prints."""
     choice = choice if isinstance(choice, dict) else {}
     page_break = choice.get('page_break')
     if not isinstance(page_break, bool):
@@ -30,7 +35,11 @@ def section_choice(choice):
     if isinstance(space, bool) or not isinstance(space, (int, float)) or space != space:  # bools and NaN out
         space = 0
     space = min(max(float(space), 0.0), MAX_SPACE_ABOVE_MM)
-    return {'page_break': page_break, 'space_above': space}
+    scale = choice.get('scale')
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or scale != scale:
+        scale = 1.0
+    scale = min(max(float(scale), MIN_SCALE), MAX_SCALE)
+    return {'page_break': page_break, 'space_above': space, 'scale': scale}
 
 
 def mark_flowable(flowable, key, lead=False):
@@ -49,6 +58,54 @@ class SectionSpacer(Spacer):
 
     def split(self, availWidth, availHeight):
         return [Spacer(0, 0)]
+
+
+class ScaledFlowable(Flowable):
+    """A flowable printed ``scale`` times its size: it is laid out in the space available divided by ``scale`` and
+    drawn scaled up, so a section built for a width narrower by the same factor still fills the frame. Its text,
+    lines and pictures all grow or shrink together, and it splits across pages as the flowable it holds does."""
+
+    def __init__(self, flowable, scale):
+        super().__init__()
+        self.flowable = flowable
+        self.scale = scale
+
+    def __repr__(self):
+        return f'ScaledFlowable({self.flowable!r}, {self.scale})'
+
+    def wrap(self, availWidth, availHeight):
+        canv = getattr(self, 'canv', None)
+        width, height = self.flowable.wrapOn(canv, availWidth / self.scale, availHeight / self.scale)
+        self.width, self.height = width * self.scale, height * self.scale
+        return self.width, self.height
+
+    def split(self, availWidth, availHeight):
+        canv = getattr(self, 'canv', None)
+        parts = self.flowable.splitOn(canv, availWidth / self.scale, availHeight / self.scale)
+        return [ScaledFlowable(part, self.scale) for part in parts]
+
+    def getSpaceBefore(self):
+        return self.flowable.getSpaceBefore() * self.scale
+
+    def getSpaceAfter(self):
+        return self.flowable.getSpaceAfter() * self.scale
+
+    def getKeepWithNext(self):
+        return self.flowable.getKeepWithNext()
+
+    def draw(self):
+        self.canv.saveState()
+        self.canv.scale(self.scale, self.scale)
+        self.flowable.drawOn(self.canv, 0, 0)
+        self.canv.restoreState()
+
+
+def scaled(flowable, scale):
+    """``flowable`` printed at ``scale``; a break, or anything else the doc template acts on rather than draws,
+    is left as it is."""
+    if scale == 1 or isinstance(flowable, (ActionFlowable, PageBreak)):
+        return flowable
+    return ScaledFlowable(flowable, scale)
 
 
 class SectionRecorder:
