@@ -1210,48 +1210,79 @@ class SectionTests(unittest.TestCase):
         return report, report.load_xml_and_make_pdf(
             f'<document page_size="A4" page_orientation="portrait">{body}</document>').getvalue()
 
-    def test_scale_prints_the_section_larger_or_smaller(self):
+    def test_font_scale_prints_the_sections_text_larger_or_smaller(self):
         body = f'<section key="a">{self.lines(3)}</section><section key="b">{self.lines(3, "b")}</section>'
         _, plain = self.build_bytes(body)
         for scale in (0.8, 1.2):
-            _, scaled = self.build_bytes(body, layout={'b': {'scale': scale}})
+            _, scaled = self.build_bytes(body, layout={'b': {'font_scale': scale}})
             self.assertAlmostEqual(self.first_size(plain, 'b 0') * scale, self.first_size(scaled, 'b 0'), delta=0.05)
             self.assertAlmostEqual(self.first_size(plain, 'line 0'), self.first_size(scaled, 'line 0'), delta=0.05)
 
-    def test_a_scaled_table_still_fills_the_width(self):
-        body = ('<section key="t"><table><tr><td width="30%">left</td><td>right</td></tr></table></section>')
+    @staticmethod
+    def words(document_bytes, text):
+        """Each line ``text`` is on, as ``(x0, x1, y)``, from the first page."""
+        with fitz.open('pdf', document_bytes) as document:
+            return [(w[0], w[2], round(w[3])) for w in document[0].get_text('words') if w[4] == text]
 
-        def right_edge(document_bytes):
+    def test_larger_text_wraps_afresh_in_the_same_width(self):
+        text = ' '.join(f'word{n}' for n in range(120))
+        body = (f'<section key="p"><p>{text}</p></section>'
+                f'<section key="t"><table><tr><td width="40%"><![CDATA[{text}]]></td><td>right</td></tr></table>'
+                '</section>')
+
+        def lines(document_bytes):
             with fitz.open('pdf', document_bytes) as document:
-                return document[0].search_for('right')[0].x0
+                spans = [line for block in document[0].get_text('dict')['blocks'] for line in block.get('lines', [])]
+                return [line['bbox'] for line in spans if 'word' in ''.join(s['text'] for s in line['spans'])]
         _, plain = self.build_bytes(body)
-        for scale in (0.7, 1.4):
-            _, scaled = self.build_bytes(body, layout={'t': {'scale': scale}})
-            # The second column starts 30% of the way across either way, so the table is as wide as before; only
-            # the cell's padding (a few points) scales with the text.
-            self.assertAlmostEqual(right_edge(plain), right_edge(scaled), delta=3)
+        _, larger = self.build_bytes(body, layout={'p': {'font_scale': 1.4}, 't': {'font_scale': 1.4}})
+        plain_lines, larger_lines = lines(plain), lines(larger)
+        # More lines, none of them reaching further right than the widest line printed at the template's size.
+        self.assertGreater(len(larger_lines), len(plain_lines))
+        self.assertLessEqual(max(box[2] for box in larger_lines), max(box[2] for box in plain_lines) + 1)
+        # The table's second column has not moved.
+        self.assertAlmostEqual(self.words(plain, 'right')[0][0], self.words(larger, 'right')[0][0], delta=0.5)
 
-    def test_a_larger_section_takes_more_pages_and_splits_across_them(self):
+    def test_pictures_and_space_are_not_scaled(self):
+        body = (f'<section key="a">{self.lines(1)}</section>'
+                f'<section key="b"><spacer style="height:30"/><p>after</p></section>')
+        before, _ = self.build(body)
+        after, _ = self.build(body, layout={'b': {'font_scale': 2}})
+        self.assertEqual(self.section(before, 'b')['top_mm'], self.section(after, 'b')['top_mm'])
+        _, plain = self.build_bytes(body)
+        _, larger = self.build_bytes(body, layout={'b': {'font_scale': 2}})
+        # The 30 mm (85 pt) spacer is still 30 mm: "after" ends where it did, but for its line being twice as tall.
+        self.assertAlmostEqual(self.words(plain, 'after')[0][2], self.words(larger, 'after')[0][2], delta=20)
+
+    def test_a_style_shared_with_another_section_is_left_alone(self):
+        body = (f'<section key="a"><p class="x">one</p></section><section key="b"><p class="x">two</p></section>')
+        body = '<style>x { font_size:9; }</style>' + body
+        _, plain = self.build_bytes(body)
+        _, scaled = self.build_bytes(body, layout={'b': {'font_scale': 1.5}})
+        self.assertAlmostEqual(self.first_size(plain, 'one'), self.first_size(scaled, 'one'), delta=0.05)
+        self.assertAlmostEqual(self.first_size(plain, 'two') * 1.5, self.first_size(scaled, 'two'), delta=0.05)
+
+    def test_larger_text_takes_more_pages_and_splits_across_them(self):
         body = f'<section key="long">{self.lines(100)}</section><section key="end">{self.lines(1, "end")}</section>'
         plain, plain_pages = self.build(body)
-        larger, larger_pages = self.build(body, layout={'long': {'scale': 1.5}})
+        larger, larger_pages = self.build(body, layout={'long': {'font_scale': 1.5}})
         self.assertGreater(len(larger_pages), len(plain_pages))
         self.assertEqual(len(larger_pages), self.section(larger, 'long')['end_page'])
         text = ''.join(larger_pages)
         for n in range(100):
             self.assertIn(f'line {n}\n', text)
 
-    def test_a_scale_of_one_prints_as_no_layout(self):
+    def test_a_font_scale_of_one_prints_as_no_layout(self):
         body = f'<section key="a">{self.lines(3)}</section>'
         _, plain = self.build(body)
-        _, same = self.build(body, layout={'a': {'scale': 1}})
+        _, same = self.build(body, layout={'a': {'font_scale': 1}})
         self.assertEqual(plain, same)
 
     def test_a_bad_layout_still_prints(self):
         body = f'<section key="a">{self.lines(3)}</section>'
         for layout in ({'a': 'x'}, {'a': {'page_break': 'yes', 'space_above': 'lots'}}, {'a': {'space_above': 1e9}},
-                       {'a': {'scale': 'big'}}, {'a': {'scale': 0}}, {'a': {'scale': float('nan')}},
-                       {'a': {'scale': 1e9}}, 'nonsense'):
+                       {'a': {'font_scale': 'big'}}, {'a': {'font_scale': 0}},
+                       {'a': {'font_scale': float('nan')}}, {'a': {'font_scale': 1e9}}, 'nonsense'):
             report, pages = self.build(body, layout=layout if isinstance(layout, dict) else None)
             self.assertEqual(1, report.layout_report['pages'])
 

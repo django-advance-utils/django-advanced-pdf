@@ -21,7 +21,7 @@ from .svg_tools.svg_scaled_renderer import SvgScaledRenderer
 from .utils import DocTemplate, get_page_size_from_element, intcomma_currency, ColumnWidthPercentage, \
     MyTDUserHtmlParser, \
     get_boolean_value, ReportXMLError, ObjectPosition
-from .sections import SectionSpacer, is_true, mark_flowable, scaled, section_choice
+from .sections import SectionSpacer, is_true, mark_flowable, scale_text, section_choice
 from ..pagers.base import BasePager
 from ..pagers.border import BorderPager
 
@@ -68,7 +68,8 @@ class ReportXML(object):
 
     def __init__(self, object_lookup=None, pager_kwargs=None, test_mode=False, status_method=None, layout=None):
         self.styles = {}
-        # Per-section choices, keyed by a <section>'s key: {'page_break': bool, 'space_above': mm, 'scale': 1.1}.
+        # Per-section choices, keyed by a <section>'s key: {'page_break': bool, 'space_above': mm,
+        # 'font_scale': 1.1}.
         self.layout = layout or {}
         # The sections met while reading the xml, in order, and after a build where each one landed.
         self.sections = []
@@ -354,10 +355,10 @@ class ReportXML(object):
 
         Printed with no layout, a section is exactly its children: ``break="true"`` puts the same PageBreak a
         <page_break/> would. ``self.layout[key]`` can turn that break on or off (``page_break``), put space
-        above the section (``space_above``, in mm) and print it larger or smaller (``scale``): its elements are
-        then built for the width divided by the scale, so tables size their columns to it, and drawn scaled, so
-        the section still fills the width. Every flowable is marked with the key, so the build can report the
-        page each section starts and ends on (``layout_report``).
+        above the section (``space_above``, in mm) and print its text larger or smaller (``font_scale``): every
+        font size and line spacing in it, with widths, pictures and lines left as they are, so the text wraps
+        afresh. Every flowable is marked with the key, so the build can report the page each section starts and
+        ends on (``layout_report``).
 
         Sections do not nest: one inside another prints as part of the outer section, its own break and layout
         ignored, so every flowable belongs to one section and the report lists them in print order.
@@ -386,7 +387,7 @@ class ReportXML(object):
             for child in element.getchildren():
                 self.process_element(element=child,
                                      story=content,
-                                     page_width=page_width / choice['scale'],
+                                     page_width=page_width,
                                      page_height=page_height,
                                      top_border=top_border,
                                      bottom_border=bottom_border)
@@ -394,7 +395,7 @@ class ReportXML(object):
             self._in_section = False
         if not content:
             return
-        content = [scaled(flowable, choice['scale']) for flowable in content]
+        scale_text(content, choice['font_scale'])
 
         default_break = is_true(element.get('break'))
         lead = []
