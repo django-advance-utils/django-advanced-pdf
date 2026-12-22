@@ -2097,10 +2097,10 @@ class LineStyleTests(unittest.TestCase):
     def rows_with_a_line_below(style, tag='table'):
         """
         The rows of a five-row table, printed, that have a line straight under their text.  The
-        style is on the table, or on its last row or that row's cell.
+        style is on the table, or on its fourth row, row 3, or that row's cell.
         """
-        def styled(name, row=4):
-            return f'<{name} style="{style}">' if name == tag and row == 4 else f'<{name}>'
+        def styled(name, row=3):
+            return f'<{name} style="{style}">' if name == tag and row == 3 else f'<{name}>'
 
         rows = ''.join(f'{styled("tr", row)}{styled("td", row)}row{row}</td></tr>' for row in range(5))
         result = ReportXML(test_mode=True).load_xml_and_make_pdf(
@@ -2124,9 +2124,13 @@ class LineStyleTests(unittest.TestCase):
         self.assertEqual([('LINEBELOW', (0, 1), (-1, -2), 0.5, colors.HexColor('#FF0000'))],
                          self.command('line_below:0.5,#FF0000,1,-2'))
 
-    def test_a_first_and_a_last_row_on_a_cell_are_still_the_tables_at_its_full_width(self):
-        self.assertEqual([('LINEBELOW', (0, 1), (-1, 3), 0.5, colors.HexColor('#FF0000'))],
-                         self.command('line_below:0.5,#FF0000,1,3', start_col=2, start_row=4, end_col=2, end_row=4))
+    def test_a_cells_line_style(self):
+        red = colors.HexColor('#FF0000')
+        cell = {'start_col': 2, 'start_row': 4, 'end_col': 2, 'end_row': 4}
+        # a last row is the table's, at its full width; without one it stops at the cell
+        self.assertEqual([('LINEBELOW', (0, 1), (-1, 3), 0.5, red)], self.command('line_below:0.5,#FF0000,1,3', **cell))
+        self.assertEqual([('LINEBELOW', (0, 1), (2, 4), 0.5, red)], self.command('line_below:0.5,#FF0000,1', **cell))
+        self.assertEqual([('LINEBELOW', (2, 4), (2, 4), 0.5, red)], self.command('line_below:0.5,#FF0000', **cell))
 
     def test_the_shorter_forms_on_a_table_run_to_its_last_row(self):
         red = colors.HexColor('#FF0000')
@@ -2143,6 +2147,7 @@ class LineStyleTests(unittest.TestCase):
     def test_the_lines_print_on_those_rows_when_the_style_is_on_a_row_or_a_cell(self):
         for tag in ('tr', 'td'):
             with self.subTest(tag=tag):
-                self.assertEqual([4], self.rows_with_a_line_below('line_below:0.5,#FF0000', tag))
-                self.assertEqual([1, 2, 3, 4], self.rows_with_a_line_below('line_below:0.5,#FF0000,1', tag))
-                self.assertEqual([1, 2, 3], self.rows_with_a_line_below('line_below:0.5,#FF0000,1,3', tag))
+                self.assertEqual([3], self.rows_with_a_line_below('line_below:0.5,#FF0000', tag))
+                self.assertEqual([1, 2, 3], self.rows_with_a_line_below('line_below:0.5,#FF0000,1', tag))
+                self.assertEqual([1, 2], self.rows_with_a_line_below('line_below:0.5,#FF0000,1,2', tag))
+                self.assertEqual([1, 2, 3, 4], self.rows_with_a_line_below('line_below:0.5,#FF0000,1,4', tag))
