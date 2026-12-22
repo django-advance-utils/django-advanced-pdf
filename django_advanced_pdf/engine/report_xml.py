@@ -23,6 +23,7 @@ from .utils import DocTemplate, get_page_size_from_element, intcomma_currency, C
     MyTDUserHtmlParser, \
     get_boolean_value, ReportXMLError, ObjectPosition
 from .sections import KeepOnPage, SectionSpacer, is_true, mark_flowable, scale_text, section_choice
+from .table_styles import TableStyleCommands
 from ..pagers.base import BasePager
 from ..pagers.border import BorderPager
 
@@ -539,7 +540,7 @@ class ReportXML(object):
 
     def _process_table(self, table, table_width, page_height, page_width, top_border, bottom_border, flowed):
         main_data = []
-        main_styles = []
+        main_styles = TableStyleCommands()
         main_span = {}
 
         headers = []

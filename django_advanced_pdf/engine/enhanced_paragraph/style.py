@@ -3,10 +3,15 @@ from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 
+from ..table_styles import TableStyleCommands
+
 
 class EnhancedParagraphStyle(ParagraphStyle):
 
     def process_css_for_table_paragraph_style(self, css, other_styles, row_count, col_count):
+
+        if row_count is not None and col_count is not None and isinstance(css, TableStyleCommands):
+            css = css.for_row(row_count)
 
         for style in css:
             if row_count is not None and col_count is not None and \

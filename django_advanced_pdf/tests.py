@@ -20,8 +20,10 @@ from reportlab.platypus.doctemplate import LayoutError
 
 from django_advanced_pdf.engine.enhanced_table.enhanced_tables import (EnhancedTable, KEEP_TYPE_END, KEEP_TYPE_NA,
                                                                      KEEP_TYPE_START)
+from django_advanced_pdf.engine.enhanced_paragraph.style import EnhancedParagraphStyle
 from django_advanced_pdf.engine.report_xml import ReportXML
 from django_advanced_pdf.engine.sections import scale_text
+from django_advanced_pdf.engine.table_styles import TableStyleCommands
 from django_advanced_pdf.engine.utils import ColumnWidthPercentage
 from django_advanced_pdf.pagers.base import BasePager
 from PIL import ImageChops, Image
@@ -2077,3 +2079,59 @@ class SectionTests(unittest.TestCase):
         report, _ = self.build(body)
         self.assertEqual({'key': 'items', 'label': 'Your items', 'split': True, 'break': False},
                          {k: self.section(report, 'items')[k] for k in ('key', 'label', 'split', 'break')})
+
+
+class TableStyleCommandsTests(unittest.TestCase):
+    """A cell's text reads the commands for its row out of an index, and is styled as when it read them all."""
+
+    @staticmethod
+    def style_values(commands, row, col):
+        style = EnhancedParagraphStyle('test')
+        style.process_css_for_table_paragraph_style(commands, {}, row, col)
+        return style.fontSize, style.fontName, style.leading, style.alignment
+
+    def test_every_cell_is_styled_as_by_the_whole_list(self):
+        """Commands of every shape a table makes: for it all, a row, a cell, columns, and rows spanned, each
+        overriding some of those before it."""
+        commands = [('FONTSIZE', (0, 0), (-1, -1), 8), ('FONTNAME', (0, 0), (-1, -1), 'Helvetica')]
+        for row in range(12):
+            commands += [('FONTSIZE', (0, row), (-1, row), 10 + row), ('SPAN', (0, row), (1, row)),
+                         ('LEADING', (2, row), (3, row), 20 + row)]
+            if row % 3 == 0:
+                commands += [('ALIGN', (1, row), (1, row + 2), 'RIGHT'), ('FONTSIZE', (1, row), (2, row + 1), 40)]
+            if row % 4 == 0:
+                commands += [('FONTNAME', (0, row), (0, row), 'Courier'), ('ALIGN', (0, 0), (-1, -1), 'CENTER')]
+        for row in range(13):
+            for col in range(5):
+                with self.subTest(row=row, col=col):
+                    self.assertEqual(self.style_values(TableStyleCommands(commands), row, col),
+                                     self.style_values(commands, row, col))
+
+    def test_commands_added_after_a_row_was_read_are_found(self):
+        commands = TableStyleCommands([('FONTSIZE', (0, 0), (-1, 0), 8)])
+        self.assertEqual([('FONTSIZE', (0, 0), (-1, 0), 8)], commands.for_row(0))
+        commands.append(('FONTSIZE', (1, 0), (1, 0), 9))
+        commands.extend([('FONTSIZE', (0, 1), (-1, 1), 10), ('FONTSIZE', (0, 0), (-1, -1), 11)])
+        self.assertEqual([8, 9, 11], [command[3] for command in commands.for_row(0)])
+        self.assertEqual([10, 11], [command[3] for command in commands.for_row(1)])
+
+    def test_a_long_table_checks_each_command_few_times(self):
+        """Four times the rows took sixteen times the checks when each cell went through every command."""
+        checks = []
+        check = EnhancedParagraphStyle.is_valid_css_row
+
+        def counted(*args):
+            checks.append(args)
+            return check(*args)
+
+        def checks_for(rows):
+            checks.clear()
+            row = '<tr style="font_size:9"><td style="align:right"><b>a</b></td><td><b>b</b></td></tr>'
+            xml = f'<table style="font_size:8">{row * rows}</table>'
+            with unittest.mock.patch.object(EnhancedParagraphStyle, 'is_valid_css_row', staticmethod(counted)):
+                ReportXML().process_table(etree.fromstring(xml), table_width=100)
+            return len(checks)
+
+        few, many = checks_for(25), checks_for(100)
+        self.assertGreater(few, 0)
+        self.assertLess(many, 5 * few)
