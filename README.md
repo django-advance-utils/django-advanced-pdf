@@ -202,6 +202,10 @@ Examples seen in this repository:
 - `line_below:0.5,#000000`
 - `left_padding:1`
 
+A line style (`inner_grid`, `box`, `line_above`, `line_below`, `line_before`, `line_after`) is
+`thickness[,colour[,first row[,last row]]]`. Rows are counted from the table's first row, `0`, and negative ones from
+its last, `-1`, so `line_below:0.5,#000000,1,3` draws a line under the second, third and fourth rows only.
+
 Reference examples:
 
 - `django_examples/advanced_pdf_examples/templates/file_examples/basic.xml`

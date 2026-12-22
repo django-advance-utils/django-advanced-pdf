@@ -1425,10 +1425,9 @@ class ReportXML(object):
                               'line_after'):
                 details = style_detail.split(',')
                 if len(details) > 3:
-
                     styles.append((style_type.replace("_", "").upper(),
-                                   (0, int(float(details[2]))), (-1, float(details[3]),
-                                                                 float(details[0]), HexColor(details[1]))))
+                                   (0, int(float(details[2]))), (-1, int(float(details[3]))),
+                                   float(details[0]), HexColor(details[1])))
                 elif len(details) > 2:
                     styles.append((style_type.replace("_", "").upper(), (0, int(float(details[2]))), end_tuple,
                                    float(details[0]), HexColor(details[1])))
