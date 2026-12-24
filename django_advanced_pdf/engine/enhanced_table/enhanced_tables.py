@@ -973,6 +973,7 @@ class EnhancedTable(Table):
             self._rowHeights = H
             spanCons = {}
             last_spanned_row = 0
+            filled = filled_rows = 0  # a running total of the heights, and how many rows are in it
 
             # one pass: searching H for the next row to measure from its start each time is quadratic in its rows
             for i, row_type in enumerate(H0):
@@ -1034,9 +1035,14 @@ class EnhancedTable(Table):
                 if longTable:
                     hmax = i + 1  # we computed H[i] so known len == i+1
                     # we can terminate if all spans are complete in H[:hmax]
-                    if spanCons and hmax > last_spanned_row and int(sum(H[:hmax]) + 0.5) > int(availHeight + 0.5):
-                        H[hmax:] = [UNDEFINED_ROW if row is None else row for row in H[hmax:]]
-                        break
+                    if spanCons and hmax > last_spanned_row:
+                        filled += sum(H[filled_rows:hmax])
+                        filled_rows = hmax
+                        # The whole sum decides, and is only worked out near the end of the page. From Python 3.12 sum()
+                        # corrects its rounding, so the running total can round to a different whole number.
+                        if filled > availHeight - 1 and int(sum(H[:hmax]) + 0.5) > int(availHeight + 0.5):
+                            H[hmax:] = [UNDEFINED_ROW if row is None else row for row in H[hmax:]]
+                            break
             if UNDEFINED_ROW not in H and OVERFLOW_ROW not in H:
                 hmax = lim
 

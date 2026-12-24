@@ -2251,21 +2251,25 @@ class RowHeightTests(unittest.TestCase):
                 self.assertEqual(row_heights, table._rowHeights)
                 self.assertEqual(heights, table._argH)
 
-    def comparisons(self, base, build, rows):
-        """How many times measuring a table compares the values ``build`` makes with a counting kind of ``base``."""
-        compared = []
+    def uses(self, base, build, rows):
+        """How many times measuring a table compares or adds up the values ``build`` makes with a counting ``base``."""
+        used = []
 
         class Counted(base):
             __hash__ = base.__hash__
 
             def __eq__(self, other):
-                compared.append(other)
+                used.append(other)
                 return base.__eq__(self, other)
 
+            def __radd__(self, other):
+                used.append(other)
+                return base.__radd__(self, other)
+
         table = build(Counted, rows)
-        compared.clear()
+        used.clear()
         table.calc_height_of_table(10 ** 6, 500)
-        return len(compared)
+        return len(used)
 
     def test_a_long_table_looks_at_each_row_few_times(self):
         """Four times the rows took sixteen times the looking when each search began again at the first row."""
@@ -2274,9 +2278,33 @@ class RowHeightTests(unittest.TestCase):
             table._argH = [counted(20), None] * (rows // 2)
             return table
 
-        few, many = self.comparisons(float, build, 50), self.comparisons(float, build, 200)
+        few, many = self.uses(float, build, 50), self.uses(float, build, 200)
         self.assertGreater(few, 0)
         self.assertLess(many, 5 * few)
+
+    def test_a_long_table_adds_up_each_height_few_times(self):
+        """After its first row span a table can stop at the page, so what it has filled is checked at each row."""
+        def build(counted, rows):
+            table = self.table([None] * rows, [(0, 1)])
+            table._argH = [None, None] + [counted(20), None] * (rows // 2 - 1)
+            return table
+
+        few, many = self.uses(float, build, 50), self.uses(float, build, 200)
+        self.assertGreater(few, 0)
+        self.assertLess(many, 5 * few)
+
+    def test_the_whole_sum_decides_where_the_page_ends(self):
+        """
+        From Python 3.12 sum() corrects its rounding: these ten heights are 162.49999999999997 to sum() and 162.5
+        added one at a time, which rounds up past the room.
+        """
+        heights = [18, 18, 14.3, 18, 18.2, 18, 7.7, 18, 14.3, 18]
+        table = self.table([None] * 13, [(0, 1)])
+        table._argH = [None if height == 18 else height for height in heights] + [None] * 3
+
+        _, measured = table.calc_height_of_table(162, 500)
+
+        self.assertEqual(10 if int(sum(heights) + 0.5) > 162 else 11, measured)
 
     def test_a_long_table_looks_at_each_row_span_few_times(self):
         """Every cell went through the list of all the cells in row spans."""
@@ -2285,6 +2313,6 @@ class RowHeightTests(unittest.TestCase):
             table._rowSpanCells = [counted(cell) for cell in table._rowSpanCells]
             return table
 
-        few, many = self.comparisons(tuple, build, 50), self.comparisons(tuple, build, 200)
+        few, many = self.uses(tuple, build, 50), self.uses(tuple, build, 200)
         self.assertGreater(few, 0)
         self.assertLess(many, 5 * few)
