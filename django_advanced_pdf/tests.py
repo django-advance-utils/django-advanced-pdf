@@ -19,7 +19,7 @@ from reportlab.platypus import Paragraph
 from reportlab.platypus.doctemplate import LayoutError
 
 from django_advanced_pdf.engine.enhanced_table.enhanced_tables import (EnhancedTable, KEEP_TYPE_END, KEEP_TYPE_NA,
-                                                                     KEEP_TYPE_START)
+                                                                       KEEP_TYPE_START, OVERFLOW_ROW, UNDEFINED_ROW)
 from django_advanced_pdf.engine.enhanced_paragraph.style import EnhancedParagraphStyle
 from django_advanced_pdf.engine.report_xml import ReportXML
 from django_advanced_pdf.engine.sections import scale_text
@@ -2214,3 +2214,77 @@ class LineStyleTests(unittest.TestCase):
                 self.assertEqual([1, 2, 3], self.rows_with_a_line_below('line_below:0.5,#FF0000,1', tag))
                 self.assertEqual([1, 2], self.rows_with_a_line_below('line_below:0.5,#FF0000,1,2', tag))
                 self.assertEqual([1, 2, 3, 4], self.rows_with_a_line_below('line_below:0.5,#FF0000,1,4', tag))
+
+
+class RowHeightTests(unittest.TestCase):
+    """The rows a table still has to measure are measured in one pass, down to the row that fills the page."""
+
+    @staticmethod
+    def table(heights, spans=()):
+        table = EnhancedTable({'row_data': [[f'r{number}', 'x'] for number in range(len(heights))]},
+                              row_heights=heights, style=[('SPAN', (0, first), (0, last)) for first, last in spans])
+        if spans:
+            table._calcSpanRanges()
+        return table
+
+    def test_rows_are_measured_down_to_the_one_that_fills_the_page(self):
+        """An unmeasured row is 18 high, 7 where it carries on a cell cut at the page before (OVERFLOW_ROW)."""
+        left = UNDEFINED_ROW
+        cases = {
+            'no row spans, so every row': ([None] * 8, (), 180, 144, 8, [18] * 8),
+            'no row spans, past the page': ([None] * 8, (), 50, 144, 8, [18] * 8),
+            'a row span on the page': ([None] * 8, [(0, 1)], 50, 54, 3, [18] * 3 + [left] * 5),
+            'a row span over the end of the page': ([None] * 8, [(0, 1), (2, 5)], 50, 108, 6, [18] * 6 + [left] * 2),
+            'a row span further on': ([None] * 8, [(6, 7)], 50, 144, 8, [18] * 8),
+            'exactly the page': ([None] * 8, [(0, 1)], 54, 72, 4, [18] * 4 + [left] * 4),
+            'heights already given': ([30, None, None, None, 30, None], [(1, 2)], 60, 66, 3,
+                                      [30, 18, 18, left, 30, left]),
+            'given and carried on rows': ([None, OVERFLOW_ROW, 5, None, UNDEFINED_ROW, None], [(3, 4)], 40, 66, 5,
+                                          [18, 7, 5, 18, 18, left]),
+            'carried on rows after the page': ([None, None, OVERFLOW_ROW, None], [(0, 1)], 20, 36, 2,
+                                               [18, 18, OVERFLOW_ROW, left]),
+        }
+        for name, (heights, spans, room, height, measured, row_heights) in cases.items():
+            with self.subTest(name):
+                table = self.table(heights, spans)
+                self.assertEqual((height, measured), table.calc_height_of_table(room, 500))
+                self.assertEqual(row_heights, table._rowHeights)
+                self.assertEqual(heights, table._argH)
+
+    def comparisons(self, base, build, rows):
+        """How many times measuring a table compares the values ``build`` makes with a counting kind of ``base``."""
+        compared = []
+
+        class Counted(base):
+            __hash__ = base.__hash__
+
+            def __eq__(self, other):
+                compared.append(other)
+                return base.__eq__(self, other)
+
+        table = build(Counted, rows)
+        compared.clear()
+        table.calc_height_of_table(10 ** 6, 500)
+        return len(compared)
+
+    def test_a_long_table_looks_at_each_row_few_times(self):
+        """Four times the rows took sixteen times the looking when each search began again at the first row."""
+        def build(counted, rows):
+            table = self.table([None] * rows)
+            table._argH = [counted(20), None] * (rows // 2)
+            return table
+
+        few, many = self.comparisons(float, build, 50), self.comparisons(float, build, 200)
+        self.assertGreater(few, 0)
+        self.assertLess(many, 5 * few)
+
+    def test_a_long_table_looks_at_each_row_span_few_times(self):
+        """Every cell went through the list of all the cells in row spans."""
+        def build(counted, rows):
+            table = self.table([None] * rows, [(row, row + 1) for row in range(0, rows, 2)])
+            table._rowSpanCells = [counted(cell) for cell in table._rowSpanCells]
+            return table
+
+        few, many = self.comparisons(tuple, build, 50), self.comparisons(tuple, build, 200)
+        self.assertGreater(few, 0)
+        self.assertLess(many, 5 * few)

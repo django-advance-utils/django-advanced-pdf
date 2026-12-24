@@ -17,6 +17,7 @@ from django_advanced_pdf.engine.utils import DecimalText
 OVERFLOW_ROW = -9999
 HEADER_FOOTER = 7777
 UNDEFINED_ROW = -8888
+UNMEASURED_ROWS = (None, OVERFLOW_ROW, UNDEFINED_ROW)
 
 KEEP_TYPE_NA = 0
 KEEP_TYPE_SPAN = 1
@@ -956,8 +957,9 @@ class EnhancedTable(Table):
             saved = None
             # get a handy list of any cells which span rows. should be ignored for sizing
             if self._spanCmds:
-                rowSpanCells = self._rowSpanCells
-                colSpanCells = self._colSpanCells
+                # ReportLab keeps these as lists, and each is looked in for every cell
+                rowSpanCells = set(self._rowSpanCells)
+                colSpanCells = set(self._colSpanCells)
                 spanRanges = self._spanRanges
                 colpositions = self._colpositions
             else:
@@ -970,24 +972,12 @@ class EnhancedTable(Table):
             H = H[:]  # make a copy as we'll change it
             self._rowHeights = H
             spanCons = {}
+            last_spanned_row = 0
 
-            find_types = []
-            if None in H:
-                find_types.append(None)
-            if OVERFLOW_ROW in H:
-                find_types.append(OVERFLOW_ROW)
-            if UNDEFINED_ROW in H:
-                find_types.append(UNDEFINED_ROW)
-
-            while None in H or OVERFLOW_ROW in H or UNDEFINED_ROW in H:
-                i = None
-                next_find_type = None
-                for find_type in find_types:
-                    if find_type in H:
-                        find_type_index = H.index(find_type)
-                        if i is None or find_type_index < i:
-                            i = find_type_index
-                            next_find_type = find_type
+            # one pass: searching H for the next row to measure from its start each time is quadratic in its rows
+            for i, row_type in enumerate(H0):
+                if row_type not in UNMEASURED_ROWS:
+                    continue
 
                 V = self._cellvalues[i]  # values for row i
                 S = self._cellStyles[i]  # styles for row i
@@ -995,7 +985,7 @@ class EnhancedTable(Table):
 
                 for j, (v, s, w) in enumerate(list(zip(V, S, W))):  # value, style, width (lengths must match)
                     ji = j, i
-                    if next_find_type == OVERFLOW_ROW:
+                    if row_type == OVERFLOW_ROW:
                         s.leading = 1
                     span = spanRanges.get(ji, None)
                     if ji in rowSpanCells and not span:
@@ -1035,6 +1025,7 @@ class EnhancedTable(Table):
                             if r0 != r1:
                                 x = r0, r1
                                 spanCons[x] = max(spanCons.get(x, t), t)
+                                last_spanned_row = max(last_spanned_row, r1)
                                 t = 0
                     if t > h:
                         h = t  # record a new maximum
@@ -1042,17 +1033,10 @@ class EnhancedTable(Table):
                 # we can stop if we have filled up all available room
                 if longTable:
                     hmax = i + 1  # we computed H[i] so known len == i+1
-                    height = int(sum(H[:hmax]) + 0.5)
-                    i_avail_height = int(availHeight + 0.5)
-                    if height > i_avail_height:
-                        # we can terminate if all spans are complete in H[:hmax]
-                        if spanCons:
-                            msr = max(x[1] for x in spanCons.keys())  # RS=[endrowspan,.....]
-                            if hmax > msr:
-                                while None in H:
-                                    next_none = H.index(None)
-                                    H[next_none] = UNDEFINED_ROW
-                                break
+                    # we can terminate if all spans are complete in H[:hmax]
+                    if spanCons and hmax > last_spanned_row and int(sum(H[:hmax]) + 0.5) > int(availHeight + 0.5):
+                        H[hmax:] = [UNDEFINED_ROW if row is None else row for row in H[hmax:]]
+                        break
             if UNDEFINED_ROW not in H and OVERFLOW_ROW not in H:
                 hmax = lim
 
