@@ -4,8 +4,8 @@ class TableStyleCommands(list):
     through them all. A cell whose text holds tags reads the commands that reach it, and most commands are for one row,
     so going through them all for each such cell took time in proportion to the square of the table's length.
 
-    Commands may only be added to the end, which is all the index allows for: after any other change to the list,
-    for_row gives the wrong commands.
+    Commands may only be added to the end, which is all the index allows for: once a row has been read, any other change
+    to the list can make for_row give the wrong commands, or fail.
     """
 
     def __init__(self, commands=()):

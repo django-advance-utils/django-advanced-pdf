@@ -2091,8 +2091,7 @@ class TableStyleCommandsTests(unittest.TestCase):
         return style.fontSize, style.fontName, style.leading, style.alignment
 
     def test_every_cell_is_styled_as_by_the_whole_list(self):
-        """Commands for the whole table, a row, a cell, columns, spanned rows, and from a given first row, each
-        overriding some of those before it."""
+        """Commands for the whole table, a row, a cell, columns, spanned rows, and from a given first row."""
         commands = [('FONTSIZE', (0, 0), (-1, -1), 8), ('FONTNAME', (0, 0), (-1, -1), 'Helvetica')]
         for row in range(12):
             commands += [('FONTSIZE', (0, row), (-1, row), 10 + row), ('SPAN', (0, row), (1, row)),
