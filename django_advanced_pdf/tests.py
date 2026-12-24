@@ -2091,14 +2091,17 @@ class TableStyleCommandsTests(unittest.TestCase):
         return style.fontSize, style.fontName, style.leading, style.alignment
 
     def test_every_cell_is_styled_as_by_the_whole_list(self):
-        """Commands of every shape a table makes: for it all, a row, a cell, columns, and rows spanned, each
+        """Commands for the whole table, a row, a cell, columns, spanned rows, and from a given first row, each
         overriding some of those before it."""
         commands = [('FONTSIZE', (0, 0), (-1, -1), 8), ('FONTNAME', (0, 0), (-1, -1), 'Helvetica')]
         for row in range(12):
             commands += [('FONTSIZE', (0, row), (-1, row), 10 + row), ('SPAN', (0, row), (1, row)),
                          ('LEADING', (2, row), (3, row), 20 + row)]
             if row % 3 == 0:
-                commands += [('ALIGN', (1, row), (1, row + 2), 'RIGHT'), ('FONTSIZE', (1, row), (2, row + 1), 40)]
+                # a face, since the next row's own size overrides the size
+                commands += [('ALIGN', (1, row), (1, row + 2), 'RIGHT'), ('FONTSIZE', (1, row), (2, row + 1), 40),
+                             ('FACE', (1, row), (2, row + 1), 'Courier'), ('LINEBELOW', (0, 5), (-1, row), 1, None),
+                             ('LEADING', (0, -2), (0, -1), 50 + row)]
             if row % 4 == 0:
                 commands += [('FONTNAME', (0, row), (0, row), 'Courier'), ('ALIGN', (0, 0), (-1, -1), 'CENTER')]
         for row in range(13):
@@ -2114,6 +2117,9 @@ class TableStyleCommandsTests(unittest.TestCase):
         commands.extend([('FONTSIZE', (0, 1), (-1, 1), 10), ('FONTSIZE', (0, 0), (-1, -1), 11)])
         self.assertEqual([8, 9, 11], [command[3] for command in commands.for_row(0)])
         self.assertEqual([10, 11], [command[3] for command in commands.for_row(1)])
+        # nothing more for row 1 alone
+        commands.append(('FONTSIZE', (0, 0), (-1, -1), 12))
+        self.assertEqual([10, 11, 12], [command[3] for command in commands.for_row(1)])
 
     def test_a_long_table_checks_each_command_few_times(self):
         """Four times the rows took sixteen times the checks when each cell went through every command."""

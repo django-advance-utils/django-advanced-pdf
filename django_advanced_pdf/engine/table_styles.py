@@ -1,10 +1,11 @@
 class TableStyleCommands(list):
     """
     A table's style commands, in the order they were read, able to give those that can reach a row without going
-    through them all. Every cell with text reads the commands that reach it, and most commands are for one row, so
-    going through them all for each cell took time in proportion to the square of the table's length.
+    through them all. A cell whose text holds tags reads the commands that reach it, and most commands are for one row,
+    so going through them all for each such cell took time in proportion to the square of the table's length.
 
-    Commands are only ever added to the end, which is all the index allows for.
+    Commands may only be added to the end, which is all the index allows for: after any other change to the list,
+    for_row gives the wrong commands.
     """
 
     def __init__(self, commands=()):
