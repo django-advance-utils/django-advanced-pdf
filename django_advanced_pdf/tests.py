@@ -2140,3 +2140,77 @@ class TableStyleCommandsTests(unittest.TestCase):
         few, many = checks_for(25), checks_for(100)
         self.assertGreater(few, 0)
         self.assertLess(many, 5 * few)
+
+
+class LineStyleTests(unittest.TestCase):
+    """
+    A line style is ``thickness[,colour[,first row[,last row]]]``.  The rows are counted from the
+    table's first row, 0, and a negative one from its last, -1, whichever tag the style is on.
+    """
+
+    LINE_TYPES = ('inner_grid', 'box', 'line_above', 'line_below', 'line_before', 'line_after')
+
+    @staticmethod
+    def command(style, **cells):
+        styles = []
+        ReportXML.convert_css_to_style(style, styles, {}, **cells)
+        return styles
+
+    @staticmethod
+    def rows_with_a_line_below(style, tag='table'):
+        """
+        The rows of a five-row table, printed, that have a line straight under their text.  The
+        style is on the table, or on its fourth row, row 3, or that row's cell.
+        """
+        def styled(name, row=3):
+            return f'<{name} style="{style}">' if name == tag and row == 3 else f'<{name}>'
+
+        rows = ''.join(f'{styled("tr", row)}{styled("td", row)}row{row}</td></tr>' for row in range(5))
+        result = ReportXML(test_mode=True).load_xml_and_make_pdf(
+            xml=f'<document title="Lines" page_size="A4">{styled("table")}{rows}</table></document>')
+        with fitz.open("pdf", result) as doc:
+            text = {word[4]: word[3] for word in doc[0].get_text('words')}
+            lines = [drawing['rect'].y0 for drawing in doc[0].get_drawings()]
+        bottoms = [text[f'row{row}'] for row in range(5)]
+        height = bottoms[1] - bottoms[0]
+        return [row for row, bottom in enumerate(bottoms)
+                if any(bottom - height / 2 < line < bottom + height / 2 for line in lines)]
+
+    def test_each_line_style_takes_a_first_and_a_last_row(self):
+        for line_type in self.LINE_TYPES:
+            with self.subTest(line_type=line_type):
+                self.assertEqual(
+                    [(line_type.replace('_', '').upper(), (0, 1), (-1, 3), 0.5, colors.HexColor('#FF0000'))],
+                    self.command(f'{line_type}:0.5,#FF0000,1,3'))
+
+    def test_the_last_row_can_count_from_the_end(self):
+        self.assertEqual([('LINEBELOW', (0, 1), (-1, -2), 0.5, colors.HexColor('#FF0000'))],
+                         self.command('line_below:0.5,#FF0000,1,-2'))
+
+    def test_a_cells_line_style(self):
+        red = colors.HexColor('#FF0000')
+        cell = {'start_col': 2, 'start_row': 4, 'end_col': 2, 'end_row': 4}
+        # a last row is the table's, at its full width; without one it stops at the cell
+        self.assertEqual([('LINEBELOW', (0, 1), (-1, 3), 0.5, red)], self.command('line_below:0.5,#FF0000,1,3', **cell))
+        self.assertEqual([('LINEBELOW', (0, 1), (2, 4), 0.5, red)], self.command('line_below:0.5,#FF0000,1', **cell))
+        self.assertEqual([('LINEBELOW', (2, 4), (2, 4), 0.5, red)], self.command('line_below:0.5,#FF0000', **cell))
+
+    def test_the_shorter_forms_on_a_table_run_to_its_last_row(self):
+        red = colors.HexColor('#FF0000')
+        self.assertEqual([('LINEBELOW', (0, 0), (-1, -1), 0.5, colors.black)], self.command('line_below:0.5'))
+        self.assertEqual([('LINEBELOW', (0, 0), (-1, -1), 0.5, red)], self.command('line_below:0.5,#FF0000'))
+        self.assertEqual([('LINEBELOW', (0, 1), (-1, -1), 0.5, red)], self.command('line_below:0.5,#FF0000,1'))
+
+    def test_the_lines_print_on_those_rows_only(self):
+        self.assertEqual([0, 1, 2, 3, 4], self.rows_with_a_line_below('line_below:0.5,#FF0000'))
+        self.assertEqual([1, 2, 3, 4], self.rows_with_a_line_below('line_below:0.5,#FF0000,1'))
+        self.assertEqual([1, 2, 3], self.rows_with_a_line_below('line_below:0.5,#FF0000,1,3'))
+        self.assertEqual([1, 2, 3], self.rows_with_a_line_below('line_below:0.5,#FF0000,1,-2'))
+
+    def test_the_lines_print_on_those_rows_when_the_style_is_on_a_row_or_a_cell(self):
+        for tag in ('tr', 'td'):
+            with self.subTest(tag=tag):
+                self.assertEqual([3], self.rows_with_a_line_below('line_below:0.5,#FF0000', tag))
+                self.assertEqual([1, 2, 3], self.rows_with_a_line_below('line_below:0.5,#FF0000,1', tag))
+                self.assertEqual([1, 2], self.rows_with_a_line_below('line_below:0.5,#FF0000,1,2', tag))
+                self.assertEqual([1, 2, 3, 4], self.rows_with_a_line_below('line_below:0.5,#FF0000,1,4', tag))

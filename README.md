@@ -202,6 +202,16 @@ Examples seen in this repository:
 - `line_below:0.5,#000000`
 - `left_padding:1`
 
+A line style (`inner_grid`, `box`, `line_above`, `line_below`, `line_before`, `line_after`) is
+`thickness[,colour[,first row[,last row]]]`:
+
+- With no rows, it covers what it is set on: the table, the row or the cell.
+- With a first and a last row, it covers those rows at the table's full width, whichever tag it is set on. Rows are
+  counted from the table's first printed row, `0`, and negative ones from its last, `-1`, so
+  `line_below:0.5,#000000,1,3` draws a line under the second, third and fourth rows only.
+- With only a first row, it stops at the end of what it is set on: the table's last row, or that row or cell.
+- Give rows only in the table's body. Leave them out in a `<header>` or `<footer>`, whose rows move from page to page.
+
 Reference examples:
 
 - `django_examples/advanced_pdf_examples/templates/file_examples/basic.xml`
